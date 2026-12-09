@@ -1,0 +1,175 @@
+// Descriptive.ev — sample summaries over an AdvancedMath.Vector. Variance uses
+// the N−ddof divisor: ddof=1 (the unbiased sample variance) is the default;
+// pass ddof=p+1 for the regression-residual case the t-tests need.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+NAMESPACE Descriptive {
+    /// The arithmetic mean of x.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC MathError when x is empty.
+    METHOD sampleMean(REFERENCE AdvancedMath::Vector x) RETURNS float64 {
+        int64 nn = x->length()
+        IF nn == 0 THEN {
+            PANIC MathError("sampleMean: empty sample")
+        }
+        RETURN (x->sum() / (nn INTO float64))
+    }
+
+    /// The sample variance of x with the N − ddof divisor: ddof = 1 is the unbiased
+    /// estimator, ddof = p + 1 the regression-residual case. Two-pass (mean first).
+    ///
+    /// Expects: ddof >= 0 (a negative ddof is not rejected).
+    /// Cost:    O(n).
+    /// Fails:   PANIC MathError when x's length is <= ddof, or x is empty.
+    METHOD sampleVariance(REFERENCE AdvancedMath::Vector x, int32 ddof) RETURNS float64 {
+        int64 nn = x->length()
+        IF nn <= ddof THEN {
+            PANIC MathError("sampleVariance: sample size must exceed ddof")
+        }
+        float64 m = sampleMean(x)
+        float64 acc = 0.0
+        int64 i = 0
+        WHILE i < nn DO {
+            float64 diff = x->get(i) - m
+            acc = acc + (diff * diff)
+            i = i + 1
+        }
+        RETURN (acc / ((nn - ddof) INTO float64))
+    }
+
+    /// The unbiased sample variance of x (ddof = 1).
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC MathError when x has fewer than 2 elements.
+    METHOD sampleVariance(REFERENCE AdvancedMath::Vector x) RETURNS float64 {
+        RETURN (sampleVariance(x, 1))
+    }
+
+    /// The standard error of the sample mean, √(s²/n).
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC MathError when x has fewer than 2 elements.
+    METHOD stdError(REFERENCE AdvancedMath::Vector x) RETURNS float64 {
+        int64 nn = x->length()
+        float64 v = sampleVariance(x, 1)
+        RETURN (AdvancedMath::LinearAlgebra.squareRoot(v / (nn INTO float64)))
+    }
+
+    /// The Pearson product-moment correlation cov(x,y) / (σx·σy), in [−1, 1].
+    ///
+    /// Returns: NaN when x or y is constant (0/0).
+    /// Cost:    O(n).
+    /// Fails:   PANIC MathError when x and y differ in length or have fewer than 2 points.
+    METHOD pearson(REFERENCE AdvancedMath::Vector x, REFERENCE AdvancedMath::Vector y) RETURNS float64 {
+        int64 nn = x->length()
+        IF y->length() != nn THEN {
+            PANIC MathError("pearson: x and y must have equal length")
+        }
+        IF nn < 2 THEN {
+            PANIC MathError("pearson: need at least 2 points")
+        }
+        float64 mx = sampleMean(x)
+        float64 my = sampleMean(y)
+        float64 sxy = 0.0
+        float64 sxx = 0.0
+        float64 syy = 0.0
+        int64 i = 0
+        WHILE i < nn DO {
+            float64 dx = x->get(i) - mx
+            float64 dy = y->get(i) - my
+            sxy = sxy + (dx * dy)
+            sxx = sxx + (dx * dx)
+            syy = syy + (dy * dy)
+            i = i + 1
+        }
+        RETURN (sxy / AdvancedMath::LinearAlgebra.squareRoot(sxx * syy))
+    }
+
+    /// The fractional ranks of x, ties averaged: a value with k values strictly less
+    /// than it among m ties occupies ranks k+1 ... k+m, averaging to k + (m+1)/2.
+    ///
+    /// Returns: a vector of x's length; a NaN element ranks 0.5 (it equals nothing, not
+    ///          even itself) and is never counted as less than another.
+    /// Cost:    O(n²) — pairwise counting, no sort.
+    /// Fails:   never.
+    METHOD rankVector(REFERENCE AdvancedMath::Vector x) RETURNS AdvancedMath::Vector {
+        int64 nn = x->length()
+        AdvancedMath::Vector ranks := CREATE(nn)
+        int64 i = 0
+        WHILE i < nn DO {
+            float64 xi = x->get(i)
+            int32 less = 0
+            int32 equal = 0
+            int64 j = 0
+            WHILE j < nn DO {
+                float64 xj = x->get(j)
+                IF xj < xi THEN {
+                    less = less + 1
+                }
+                IF xj == xi THEN {
+                    equal = equal + 1
+                }
+                j = j + 1
+            }
+            float64 rank = (less INTO float64) + (((equal + 1) INTO float64) / 2.0)
+            ranks->set(i, rank)
+            i = i + 1
+        }
+        RETURN (ranks)
+    }
+
+    /// The Spearman rank correlation — the Pearson correlation of the fractional ranks.
+    ///
+    /// Returns: NaN when x or y is constant.
+    /// Cost:    O(n²), from rankVector.
+    /// Fails:   PANIC MathError when x and y differ in length or have fewer than 2 points.
+    METHOD spearman(REFERENCE AdvancedMath::Vector x, REFERENCE AdvancedMath::Vector y) RETURNS float64 {
+        AdvancedMath::Vector rx := rankVector(x)
+        AdvancedMath::Vector ry := rankVector(y)
+        RETURN (pearson(rx, ry))
+    }
+
+    /// The sample covariance matrix of an n×p data matrix X (rows = observations):
+    /// Cᵢⱼ = (1/(n−1)) Σ (xₖᵢ − x̄ᵢ)(xₖⱼ − x̄ⱼ), computed as Xᶜᵀ·Xᶜ / (n−1).
+    ///
+    /// Returns: a fresh p×p matrix.
+    /// Cost:    O(n·p²), the Xᶜᵀ·Xᶜ product through cblas_dgemm.
+    /// Fails:   PANIC MathError when X has fewer than 2 rows.
+    METHOD covarianceMatrix(REFERENCE AdvancedMath::Matrix x) RETURNS AdvancedMath::Matrix {
+        int64 nn = x->rows()          // an extent is int64 (2026-09-08)
+        int64 p = x->columns()
+        IF nn < 2 THEN {
+            PANIC MathError("covarianceMatrix: need at least 2 observations")
+        }
+        AdvancedMath::Vector means := CREATE(p)
+        int64 j = 0
+        WHILE j < p DO {
+            float64 acc = 0.0
+            int64 i = 0
+            WHILE i < nn DO {
+                acc = acc + x->get(i, j)
+                i = i + 1
+            }
+            means->set(j, acc / (nn INTO float64))
+            j = j + 1
+        }
+        AdvancedMath::Matrix xc := CREATE(nn, p)
+        int64 ci = 0
+        WHILE ci < nn DO {
+            int64 cj = 0
+            WHILE cj < p DO {
+                xc->set(ci, cj, x->get(ci, cj) - means->get(cj))
+                cj = cj + 1
+            }
+            ci = ci + 1
+        }
+        AdvancedMath::Matrix xct := xc->transpose()
+        AdvancedMath::Matrix prod := xct * xc
+        RETURN (prod->scale(1.0 / ((nn - 1) INTO float64)))
+    }
+}

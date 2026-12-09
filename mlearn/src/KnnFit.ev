@@ -1,0 +1,155 @@
+// KnnFit.ev — a k-nearest-neighbors regressor. Non-parametric: it stores the
+// training X (n×p) and y (n×1) and, for each query, averages the y of the k
+// nearest training rows (Euclidean distance). No coefficients (coefficients()
+// returns an empty Vector); residuals are computed on demand.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+CLASS KnnFit IMPLEMENTS Fitted {
+    // The training features (n × p), copied at fit.
+    PRIVATE float64[,] trainX
+    // The training targets (n × 1), copied at fit.
+    PRIVATE float64[,] trainY
+    // The neighbour count k, 1 ≤ k ≤ n (Models.knn validates it, and that the data are finite).
+    PRIVATE int32 kNeighbors
+
+    /// Creates a fit over deep copies of the training data and the neighbour count.
+    INIT(REFERENCE float64[,] tx, REFERENCE float64[,] ty, int32 k) {
+        .trainX := DUPLICATE tx
+        .trainY := DUPLICATE ty
+        .kNeighbors = k
+    }
+
+    /// Predicts each row of x as the mean training y of its k nearest training rows
+    /// (squared Euclidean distance; a tie goes to the lower training index). Each
+    /// neighbour is picked from the training rows not yet consumed, so a distance that
+    /// overflows to +Inf is still taken in its turn.
+    ///
+    /// Expects: x has the p training columns.
+    /// Returns: a Vector of x->rows() predictions, or a STATUS.
+    /// Cost:    O(nq·n·(p + k)) for nq query rows.
+    /// Fails:   STATUS FAILURE when x->columns() differs from p, or any value of x is NaN
+    ///          or infinite.
+    METHOD predict(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Vector result | STATUS s) {
+        int64 nq = x->rows()
+        int64 p = x->columns()
+        int64 ntrain = .trainX->dim(0)
+        int64 fitted = .trainX->dim(1)
+        IF p != fitted THEN {
+            s = FAILURE(("KnnFit.predict: x has $1 columns, the model was fitted on $2")->format(p, fitted))
+            RETURN (s)
+        }
+        FOR qi = 0 UNTIL nq {
+            FOR qc = 0 UNTIL p {
+                IF NOT Math.isFinite(x->get(qi, qc)) THEN {
+                    s = FAILURE("KnnFit.predict: x must be finite (no NaN or infinity)")
+                    RETURN (s)
+                }
+            }
+        }
+        result := CREATE(nq)
+        float64[] dist
+        boolean[] consumed
+        FOR dz = 0 UNTIL ntrain {
+            dist[dz] = 0.0
+            consumed[dz] = FALSE
+        }
+        int64 q = 0
+        WHILE q < nq DO {
+            int64 jd = 0
+            WHILE jd < ntrain DO {
+                float64 d = 0.0
+                int64 c = 0
+                WHILE c < p DO {
+                    float64 diff = x->get(q, c) - .trainX[jd, c]
+                    d = d + (diff * diff)
+                    c = c + 1
+                }
+                dist[jd] = d
+                consumed[jd] = FALSE
+                jd = jd + 1
+            }
+            float64 sumy = 0.0
+            int32 nn = 0
+            WHILE nn < .kNeighbors DO {
+                int64 minIdx = nearestUnconsumed(dist, consumed)
+                sumy = sumy + .trainY[minIdx, 0]
+                consumed[minIdx] = TRUE
+                nn = nn + 1
+            }
+            result->set(q, sumy / (.kNeighbors INTO float64))
+            q = q + 1
+        }
+        RETURN (result)
+    }
+
+    /// The index of the smallest distance among the rows not yet consumed, the lowest
+    /// index winning a tie. The search starts from the first unconsumed row rather than
+    /// from a sentinel, so a +Inf distance is still chosen when nothing nearer remains.
+    ///
+    /// Expects: at least one row is unconsumed (k ≤ n guarantees it).
+    /// Returns: an index in [0, n).
+    /// Cost:    O(n).
+    /// Fails:   never.
+    PRIVATE METHOD nearestUnconsumed(REFERENCE float64[] dist, REFERENCE boolean[] consumed) RETURNS int64 {
+        int64 best = 0 - 1
+        FOR j = 0 UNTIL dist.length {
+            IF NOT consumed[j] THEN {
+                IF best < 0 THEN {
+                    best = j
+                }
+                ELSE IF dist[j] < dist[best] THEN {
+                    best = j
+                }
+            }
+        }
+        RETURN (best)
+    }
+
+    /// Non-parametric — no coefficients.
+    ///
+    /// Returns: an empty Vector.
+    /// Fails:   never.
+    METHOD coefficients() RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector out := CREATE(0)
+        RETURN (out)
+    }
+
+    /// Training residuals yᵢ − ŷᵢ, each training row predicted by its neighbours, itself
+    /// included.
+    ///
+    /// Cost:    one predict over the training data, O(n²·(p + k)).
+    /// Fails:   never.
+    METHOD residuals() RETURNS AdvancedMath::Vector {
+        int64 n = .trainX->dim(0)
+        int64 p = .trainX->dim(1)
+        AdvancedMath::Matrix tm := CREATE(n, p)
+        int64 i = 0
+        WHILE i < n DO {
+            int64 j = 0
+            WHILE j < p DO {
+                tm->set(i, j, .trainX[i, j])
+                j = j + 1
+            }
+            i = i + 1
+        }
+        AdvancedMath::Vector out := CREATE(n)
+        // predict() on our OWN stored training matrix cannot fail: it is the matrix we
+        // were fitted with, so its width matches, and Models.knn refused non-finite
+        // training data. If it somehow does, the residuals stay zero rather than the
+        // process dying: residuals() is a bare accessor by interface contract and has
+        // no STATUS slot to report through.
+        IF predict(tm) THEN {
+            AdvancedMath::Vector pred := $=
+            int64 ri = 0
+            WHILE ri < n DO {
+                out->set(ri, .trainY[ri, 0] - pred->get(ri))
+                ri = ri + 1
+            }
+        }
+        RETURN (out)
+    }
+}

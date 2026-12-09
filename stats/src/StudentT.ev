@@ -1,0 +1,139 @@
+// StudentT.ev — Student's t(ν) distribution. cdf via the regularized incomplete
+// beta; the workhorse of the small-sample t-tests. mean 0 (ν>1), variance
+// ν/(ν−2) (ν>2).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS StudentT IMPLEMENTS Distribution {
+    // The degrees of freedom ν, > 0.
+    PRIVATE float64 dof
+
+    /// Creates t(df).
+    ///
+    /// Fails:   PANIC MathError when df is NaN, infinite, or <= 0.
+    INIT(float64 df) {
+        IF (NOT Math.isFinite(df)) OR (df <= 0.0) THEN {
+            PANIC MathError("StudentT: dof must be finite and positive")
+        }
+        .dof = df
+    }
+
+    /// The Student-t density Γ((ν+1)/2) / (√(νπ)·Γ(ν/2)) · (1 + x²/ν)^(−(ν+1)/2), in log
+    /// space.
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        float64 nu = .dof
+        float64 logp = AdvancedMath::SpecialFunctions.logGamma((nu + 1.0) / 2.0) - AdvancedMath::SpecialFunctions.logGamma(nu / 2.0) - (0.5 * AdvancedMath::SpecialFunctions.naturalLog(nu * Math.PI)) - (((nu + 1.0) / 2.0) * AdvancedMath::SpecialFunctions.naturalLog(1.0 + ((x * x) / nu)))
+        RETURN (AdvancedMath::SpecialFunctions.exponential(logp))
+    }
+    /// The Student-t CDF via the regularized incomplete beta: ½·I_{ν/(ν+x²)}(ν/2, ½) for
+    /// x ≤ 0, one minus that for x > 0.
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf
+    ///          rule); the 300-iteration estimate if the continued fraction has not
+    ///          converged.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        float64 nu = .dof
+        float64 xt = nu / (nu + (x * x))
+        float64 ib = 0.5 * AdvancedMath::SpecialFunctions.regularizedBetaI(xt, nu / 2.0, 0.5)
+        IF x > 0.0 THEN {
+            RETURN (1.0 - ib)
+        }
+        RETURN (ib)
+    }
+    /// The Student-t quantile, by bisection over the symmetric monotone CDF.
+    ///
+    /// Returns 0 exactly for p = 0.5. Otherwise brackets [−1, 1], doubling each end
+    /// outward until it straddles p, then halves the bracket 100 times — far below
+    /// float64 resolution.
+    ///
+    /// Cost:    O(log |q|) + 100 CDF evaluations (q the answer), each up to 300 iterations.
+    /// Fails:   PANIC MathError when p is NaN or outside the open interval (0, 1).
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p <= 0.0) OR (p >= 1.0) THEN {
+            PANIC MathError("StudentT.quantile: p must be in (0, 1)")
+        }
+        IF p == 0.5 THEN {
+            RETURN (0.0)
+        }
+        float64 lo = 0.0 - 1.0
+        float64 hi = 1.0
+        WHILE cdf(lo) > p DO {
+            lo = lo * 2.0
+        }
+        WHILE cdf(hi) < p DO {
+            hi = hi * 2.0
+        }
+        int32 iter = 0
+        WHILE iter < 100 DO {
+            float64 mid = (lo + hi) / 2.0
+            IF cdf(mid) < p THEN {
+                lo = mid
+            }
+            ELSE {
+                hi = mid
+            }
+            iter = iter + 1
+        }
+        RETURN ((lo + hi) / 2.0)
+    }
+    /// The mean, 0.
+    ///
+    /// Fails:   PANIC MathError when ν <= 1, where the mean is undefined.
+    METHOD mean() RETURNS float64 {
+        IF .dof <= 1.0 THEN {
+            PANIC MathError("StudentT.mean: undefined for dof <= 1")
+        }
+        RETURN (0.0)
+    }
+    /// The variance ν/(ν−2).
+    ///
+    /// Fails:   PANIC MathError when ν <= 2, where the variance is undefined.
+    METHOD variance() RETURNS float64 {
+        IF .dof <= 2.0 THEN {
+            PANIC MathError("StudentT.variance: undefined for dof <= 2")
+        }
+        RETURN (.dof / (.dof - 2.0))
+    }
+    /// Draws n variates as Z / √(χ²/ν), Z a standard normal and χ² = 2·G with G a
+    /// Gamma(ν/2) draw from r (Marsaglia–Tsang), so any positive ν samples t(ν) exactly.
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n); about two normals and one uniform per draw.
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        // t = Z / sqrt(chi²_ν / ν)
+        float64 nu = .dof
+        AdvancedMath::Vector out := CREATE(n)
+        int32 i = 0
+        WHILE i < n DO {
+            float64 z = r->standardNormal()
+            float64 chi = 2.0 * r->gamma(nu / 2.0)
+            out->set(i, z / AdvancedMath::LinearAlgebra.squareRoot(chi / nu))
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

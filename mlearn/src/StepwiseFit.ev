@@ -1,0 +1,116 @@
+// StepwiseFit.ev — the result of forward stepwise selection. Unlike LinearFit it
+// was fit on a SUBSET of the columns, so it remembers which original columns were
+// selected (in order) and how wide the original X was; predict checks that width
+// and reads just the selected columns from a new X. coefficients is [intercept,
+// slope per selected column].
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+CLASS StepwiseFit IMPLEMENTS Fitted {
+    // The selected original column indices, in order.
+    PRIVATE float64[,] selected    // 1 × s, the chosen original column indices
+    // The coefficients: intercept, then one slope per selected column.
+    PRIVATE float64[,] coeffData   // (s+1) × 1  [intercept, slopes…]
+    // The training residuals.
+    PRIVATE float64[,] residData   // n × 1
+    // The column count of the X the selection was made from (predict's required width).
+    PRIVATE int64 numFeatures
+
+    /// Creates a fit over deep copies of the selection, coefficients and residuals, for
+    /// a selection made from a p-column X.
+    INIT(REFERENCE float64[,] sel, REFERENCE float64[,] c, REFERENCE float64[,] rd, int64 p) {
+        .selected := DUPLICATE sel
+        .coeffData := DUPLICATE c
+        .residData := DUPLICATE rd
+        .numFeatures = p
+    }
+
+    /// The original column index of the c-th selected column.
+    ///
+    /// Fails:   UNREACHABLE! abort when the stored index does not fit int32 (it cannot:
+    ///          indices are written from column positions).
+    PRIVATE METHOD colAt(int64 c) RETURNS int32 {
+        float64 v = .selected[0, c]
+        int32 col = 0
+        IF v AS int32 THEN {
+            col = $=
+        }
+        ELSE {
+            UNREACHABLE! => "selected index fits int32"
+        }
+        RETURN (col)
+    }
+
+    /// Predicts y for each row of x from the selected columns only.
+    ///
+    /// Expects: x has the p original columns the selection was made from; the
+    ///          unselected ones are ignored.
+    /// Returns: a Vector of x->rows() predictions, or a STATUS.
+    /// Cost:    O(n·s) for s selected columns.
+    /// Fails:   STATUS FAILURE when x->columns() differs from p.
+    METHOD predict(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Vector result | STATUS st) {
+        IF x->columns() != .numFeatures THEN {
+            st = FAILURE(("StepwiseFit.predict: x has $1 columns, the model was fitted on $2")->format(x->columns(), .numFeatures))
+            RETURN (st)
+        }
+        int64 s = .selected->dim(1)
+        int64 n = x->rows()
+        result := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            float64 pred = .coeffData[0, 0]
+            int64 c = 0
+            WHILE c < s DO {
+                pred = pred + (x->get(i, colAt(c)) * .coeffData[c + 1, 0])
+                c = c + 1
+            }
+            result->set(i, pred)
+            i = i + 1
+        }
+        RETURN (result)
+    }
+
+    /// The s + 1 coefficients: intercept, then one slope per selected column.
+    ///
+    /// Fails:   never.
+    METHOD coefficients() RETURNS AdvancedMath::Vector {
+        int64 k = .coeffData->dim(0)
+        AdvancedMath::Vector out := CREATE(k)
+        int64 i = 0
+        WHILE i < k DO {
+            out->set(i, .coeffData[i, 0])
+            i = i + 1
+        }
+        RETURN (out)
+    }
+    /// The n training residuals y − ŷ.
+    ///
+    /// Fails:   never.
+    METHOD residuals() RETURNS AdvancedMath::Vector {
+        int64 n = .residData->dim(0)
+        AdvancedMath::Vector out := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            out->set(i, .residData[i, 0])
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// The selected original column indices, in order.
+    ///
+    /// Fails:   never.
+    METHOD selectedColumns() RETURNS AdvancedMath::Vector {
+        int64 s = .selected->dim(1)
+        AdvancedMath::Vector out := CREATE(s)
+        int64 c = 0
+        WHILE c < s DO {
+            out->set(c, .selected[0, c])
+            c = c + 1
+        }
+        RETURN (out)
+    }
+}

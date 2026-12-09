@@ -1,0 +1,45 @@
+// SvdResult.ev — the full singular value decomposition A = U·Σ·Vᵀ, returned by
+// `LinearAlgebra.svdFull`. Pipe-XOR can carry only one success value, so the
+// three factors are wrapped in this class (a struct can't hold ND-array fields).
+// Economy shapes for an m×n A: U is m×min(m,n), the singular values are length
+// min(m,n) (descending), and Vᵀ is min(m,n)×n.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE AdvancedMath
+
+CLASS SvdResult {
+    // The left singular vectors as columns, U, shape m×min(m,n).
+    PRIVATE float64[,] u
+    // The singular values, descending, length min(m,n).
+    PRIVATE float64[] s
+    // The right singular vectors, transposed, Vᵀ, shape min(m,n)×n.
+    PRIVATE float64[,] vt
+
+    /// Creates a result holding deep copies of the three factors.
+    INIT(REFERENCE float64[,] uIn, REFERENCE float64[] sIn, REFERENCE float64[,] vtIn) {
+        .u := DUPLICATE uIn
+        .s := DUPLICATE sIn
+        .vt := DUPLICATE vtIn
+    }
+
+    /// The left singular vectors as columns — U, shape m×min(m,n).
+    ///
+    /// Fails:   never.
+    METHOD leftVectors() RETURNS float64[,] {
+        RETURN (.u)
+    }
+    /// The singular values, descending — length min(m,n).
+    ///
+    /// Fails:   never.
+    METHOD singularValues() RETURNS float64[] {
+        RETURN (.s)
+    }
+    /// The right singular vectors, already transposed — Vᵀ, shape min(m,n)×n.
+    ///
+    /// Fails:   never.
+    METHOD rightVectorsTransposed() RETURNS float64[,] {
+        RETURN (.vt)
+    }
+}

@@ -1,0 +1,53 @@
+// PCAResult.ev — the output of pca: the k-component scores (n×k), the loadings
+// (p×k, the principal directions), and the explained-variance ratio per
+// component (length k). Stored as float64[,] (native ND deep-copy on `:=`); the
+// Matrix/Vector faces are materialized on demand.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+CLASS PCAResult {
+    // The component scores (n × k).
+    PRIVATE float64[,] scoresData
+    // The loadings (p × k), one principal direction per column.
+    PRIVATE float64[,] loadingsData
+    // The explained-variance ratio per component (k × 1).
+    PRIVATE float64[,] explainedData
+
+    /// Creates a result over deep copies of the scores, loadings and explained ratios.
+    INIT(REFERENCE float64[,] s, REFERENCE float64[,] l, REFERENCE float64[,] e) {
+        .scoresData := DUPLICATE s
+        .loadingsData := DUPLICATE l
+        .explainedData := DUPLICATE e
+    }
+
+    /// Component scores — each observation projected onto the k components (n×k).
+    ///
+    /// Fails:   never.
+    METHOD scores() RETURNS AdvancedMath::Matrix {
+        AdvancedMath::Matrix out := CREATE(.scoresData)
+        RETURN (out)
+    }
+    /// Loadings — the principal directions, one per column (p×k).
+    ///
+    /// Fails:   never.
+    METHOD loadings() RETURNS AdvancedMath::Matrix {
+        AdvancedMath::Matrix out := CREATE(.loadingsData)
+        RETURN (out)
+    }
+    /// Explained-variance ratio for each of the k components (sums to ≤ 1).
+    ///
+    /// Fails:   never.
+    METHOD explainedVariance() RETURNS AdvancedMath::Vector {
+        int64 k = .explainedData->dim(0)
+        AdvancedMath::Vector out := CREATE(k)
+        int64 i = 0
+        WHILE i < k DO {
+            out->set(i, .explainedData[i, 0])
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

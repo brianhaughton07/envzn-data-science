@@ -1,0 +1,143 @@
+// LinearFit.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// LinearFit.ev — a fitted linear model (the result of ols/ridge). Stores the
+// coefficient column (k×1, intercept first when present), the training-residual
+// column (n×1), and the augmented design matrix (n×k) — all as `float64[,]` (they
+// deep-copy natively on `:=`, and the design lets the diagnostics recover
+// σ̂²(XᵀX)⁻¹ without a refit). `coefficients`/`residuals` materialize a Vector on
+// demand.
+MODULE mlearn
+
+CLASS LinearFit IMPLEMENTS Fitted {
+    // The coefficient column (k × 1), intercept first when present.
+    PRIVATE float64[,] coeffData
+    // The training residual column (n × 1).
+    PRIVATE float64[,] residData
+    // The augmented training design matrix (n × k), intercept column first when present.
+    PRIVATE float64[,] design
+    // Whether column 0 of the design is the intercept's column of 1s.
+    PRIVATE boolean hasIntercept
+
+    /// Creates a fit over deep copies of the coefficients, residuals and design.
+    INIT(REFERENCE float64[,] c, REFERENCE float64[,] rd, REFERENCE float64[,] d, boolean intercept) {
+        .coeffData := DUPLICATE c
+        .residData := DUPLICATE rd
+        .design := DUPLICATE d
+        .hasIntercept = intercept
+    }
+
+    /// The k fitted coefficients, intercept first when present.
+    ///
+    /// Cost:    O(k) — materializes a fresh Vector.
+    /// Fails:   never.
+    METHOD coefficients() RETURNS AdvancedMath::Vector {
+        int64 k = .coeffData->dim(0)
+        AdvancedMath::Vector out := CREATE(k)
+        int64 i = 0
+        WHILE i < k DO {
+            out->set(i, .coeffData[i, 0])
+            i = i + 1
+        }
+        RETURN (out)
+    }
+    /// The n training residuals y − ŷ.
+    ///
+    /// Cost:    O(n) — materializes a fresh Vector.
+    /// Fails:   never.
+    METHOD residuals() RETURNS AdvancedMath::Vector {
+        int64 n = .residData->dim(0)
+        AdvancedMath::Vector out := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            out->set(i, .residData[i, 0])
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// Predicts y for each row of x: the row (with a leading 1 when the fit has an
+    /// intercept) times the coefficients.
+    ///
+    /// Expects: x has the fit's p feature columns (k − 1 with an intercept, k without).
+    /// Returns: a Vector of x->rows() predictions, or a STATUS.
+    /// Cost:    O(n·k) to build the design, plus one matmul.
+    /// Fails:   STATUS FAILURE when x->columns() differs from p.
+    METHOD predict(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Vector result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        int64 k = .coeffData->dim(0)
+        int64 fitted = featureCount()
+        IF p != fitted THEN {
+            s = FAILURE(("LinearFit.predict: x has $1 columns, the model was fitted on $2")->format(p, fitted))
+            RETURN (s)
+        }
+        float64[n, k] designMat
+        int64 i = 0
+        WHILE i < n DO {
+            int32 col = 0
+            IF .hasIntercept THEN {
+                designMat[i, 0] = 1.0
+                col = 1
+            }
+            int64 j = 0
+            WHILE j < p DO {
+                designMat[i, col + j] = x->get(i, j)
+                j = j + 1
+            }
+            i = i + 1
+        }
+        float64[,] pred := AdvancedMath::LinearAlgebra.matmul(designMat, .coeffData)
+        result := CREATE(n)
+        int64 oi = 0
+        WHILE oi < n DO {
+            result->set(oi, pred[oi, 0])
+            oi = oi + 1
+        }
+        RETURN (result)
+    }
+
+    // ── inference support (for Diagnostics; not part of the Fitted contract) ──
+
+    /// The augmented design matrix (n × k), intercept column included when present.
+    ///
+    /// Fails:   never.
+    METHOD designMatrix() RETURNS float64[,] {
+        RETURN (.design)
+    }
+    /// The residual column (n × 1).
+    ///
+    /// Fails:   never.
+    METHOD residualColumn() RETURNS float64[,] {
+        RETURN (.residData)
+    }
+    /// Whether the fit carries an intercept as column 0 of its design.
+    ///
+    /// Fails:   never.
+    METHOD hasInterceptColumn() RETURNS boolean {
+        RETURN (.hasIntercept)
+    }
+    /// The number of feature columns the model was fitted on: the design's k, less the
+    /// intercept column when present.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD featureCount() RETURNS int64 {
+        int64 p = .design->dim(1)
+        IF .hasIntercept THEN {
+            p = p - 1
+        }
+        RETURN (p)
+    }
+    /// Residual degrees of freedom: n − k.
+    ///
+    /// Returns: n − k, which is zero or negative when n ≤ k. This accessor does not check
+    ///          it; every Diagnostics method that divides by it (coefStdErrors,
+    ///          coefZScores, groupFstat) returns FAILURE when it is ≤ 0.
+    /// Fails:   never.
+    METHOD residualDof() RETURNS int64 {
+        RETURN (.design->dim(0) - .design->dim(1))
+    }
+}

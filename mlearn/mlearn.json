@@ -1,0 +1,9 @@
+{
+  "name": "mlearn",
+  "version": "2.0.0+20",
+  "target": "shared_library",
+  "dependencies": [
+    { "name": "AdvancedMath", "path": "../AdvancedMath" },
+    { "name": "stats", "path": "../stats" }
+  ]
+}

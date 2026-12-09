@@ -1,0 +1,245 @@
+// Matrix.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// Matrix.ev — dense row×column matrix of float64: Envzn's NumPy face over the
+// #31 `float64[,]` primitive (column-major storage; the raw buffer is the BLAS
+// perf seam used from Phase 3 on). Phase 1 surface: construction, element
+// access, shape, operator `+`/`-`/`*` (matrix multiply), elementwise product
+// (`hadamard`), scalar `scale`/`negate`, `transpose`, reductions
+// (`sum`/`mean`/`minimum`/`maximum`), and `equals`.
+//
+// `*` is matrix multiplication (linear-algebra convention). Phase 1 implements
+// it in pure Envzn (naive triple loop, correctness-first); Phase 3 swaps in the
+// BLAS-backed kernel (dgemm) over the column-major buffer seam for speed —
+// behind the same `*` surface.
+//
+// Shape conformance is a precondition: a mismatched `+`/`-`/`hadamard` or a
+// non-conformable `*` is a caller defect and raises `PANIC LinearAlgebraError` (the
+// NumPy-ValueError analog), never a STATUS. Recoverable numeric failures
+// (Phase 3: a singular system in `solve`) return STATUS instead.
+MODULE AdvancedMath
+
+CLASS Matrix {
+    // The cells, column-major, so the buffer is the BLAS/LAPACK ABI as-is.
+    PRIVATE float64[,] data
+
+    /// Creates a rows × cols matrix of zeros.
+    ///
+    /// Fails:   PANIC MathError when an extent is negative or beyond int32.
+    INIT(int64 rows, int64 cols) {          // extents are int64 (2026-09-08)
+        float64[rows,cols] tmp
+        .data := tmp
+    }
+
+    /// Creates a matrix over a deep copy of a column-major `float64[,]`. Used by
+    /// the BLAS-backed `*` to wrap a dgemm result.
+    INIT(REFERENCE float64[,] buf) {
+        .data := DUPLICATE buf
+    }
+
+    // ── shape + element access ────────────────────────────────────────────────
+    /// The number of rows.
+    ///
+    /// Fails:   never.
+    METHOD rows() RETURNS int64 {
+        RETURN (.data->dim(0))
+    }
+    /// The number of columns.
+    ///
+    /// Fails:   never.
+    METHOD columns() RETURNS int64 {
+        RETURN (.data->dim(1))
+    }
+    /// The element at row i, column j.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i or j is outside its extent.
+    METHOD get(int64 i, int64 j) RETURNS float64 {
+        RETURN (.data[i,j])
+    }
+    /// Replaces the element at row i, column j with v.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i or j is outside its extent.
+    MODIFY METHOD set(int64 i, int64 j, float64 v) {
+        .data[i,j] = v
+    }
+
+    /// Panics with LinearAlgebraError unless other has the same rows and columns.
+    PRIVATE METHOD requireSameShape(REFERENCE Matrix other) {
+        IF (.data->dim(0) != other.data->dim(0)) OR (.data->dim(1) != other.data->dim(1)) THEN {
+            PANIC LinearAlgebraError("Matrix shape mismatch")
+        }
+    }
+
+    // ── element-wise arithmetic ───────────────────────────────────────────────
+    /// Returns the element-wise sum, `A + B`, as a fresh matrix.
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   PANIC LinearAlgebraError when the shapes differ.
+    OPERATOR +(REFERENCE Matrix other) RETURNS Matrix {
+        requireSameShape(other)
+        Matrix out := CREATE(.data->dim(0), .data->dim(1))
+        FOR (i, j) IN .data {
+            out->set(i, j, .data[i,j] + other.data[i,j])
+        }
+        RETURN (out)
+    }
+
+    /// Returns the element-wise difference, `A - B`, as a fresh matrix.
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   PANIC LinearAlgebraError when the shapes differ.
+    OPERATOR -(REFERENCE Matrix other) RETURNS Matrix {
+        requireSameShape(other)
+        Matrix out := CREATE(.data->dim(0), .data->dim(1))
+        FOR (i, j) IN .data {
+            out->set(i, j, .data[i,j] - other.data[i,j])
+        }
+        RETURN (out)
+    }
+
+    /// Returns the matrix product `A * B`: self is m×k, other is k×n → m×n.
+    ///
+    /// Routed through Accelerate `cblas_dgemm` (via `LinearAlgebra.matmul`) over
+    /// the column-major buffer seam, behind the same `*` surface the naive V1
+    /// product exposed. The element-wise product is `hadamard`.
+    ///
+    /// Cost:    one cblas_dgemm call, O(m·k·n), plus a copy of the m×n result.
+    /// Fails:   PANIC LinearAlgebraError when the inner dimensions disagree or an
+    ///          extent exceeds the BLAS int32 range.
+    OPERATOR *(REFERENCE Matrix other) RETURNS Matrix {
+        Matrix out := CREATE(LinearAlgebra.matmul(.data, other.data))
+        RETURN (out)
+    }
+
+    /// Returns the element-wise (Hadamard) product, the per-cell product, as a
+    /// fresh matrix. (Matrix multiplication is `*`.)
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   PANIC LinearAlgebraError when the shapes differ.
+    METHOD hadamard(REFERENCE Matrix other) RETURNS Matrix {
+        requireSameShape(other)
+        Matrix out := CREATE(.data->dim(0), .data->dim(1))
+        FOR (i, j) IN .data {
+            out->set(i, j, .data[i,j] * other.data[i,j])
+        }
+        RETURN (out)
+    }
+
+    /// Returns a fresh matrix with every cell multiplied by k.
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   never.
+    METHOD scale(float64 k) RETURNS Matrix {
+        Matrix out := CREATE(.data->dim(0), .data->dim(1))
+        FOR (i, j) IN .data {
+            out->set(i, j, .data[i,j] * k)
+        }
+        RETURN (out)
+    }
+
+    /// Returns the additive inverse, `-A`, as a fresh matrix.
+    ///
+    /// A named method, since unary `operator -` is not yet supported on a class
+    /// (see issue #82).
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   never.
+    METHOD negate() RETURNS Matrix {
+        RETURN (scale(0.0 - 1.0))
+    }
+
+    /// Returns the transpose, a fresh (columns × rows) matrix with
+    /// `out[j,i] = self[i,j]`.
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   never.
+    METHOD transpose() RETURNS Matrix {
+        Matrix out := CREATE(.data->dim(1), .data->dim(0))
+        FOR (i, j) IN .data {
+            out->set(j, i, .data[i,j])
+        }
+        RETURN (out)
+    }
+
+    /// Returns a fresh matrix holding f applied to every element.
+    ///
+    /// Cost:    O(rows · columns) calls of f.
+    /// Fails:   never of its own; whatever f raises propagates.
+    METHOD map(LAMBDA f) RETURNS Matrix {
+        Matrix out := CREATE(.data->dim(0), .data->dim(1))
+        FOR (i, j) IN .data {
+            float64 mapped = f(.data[i,j])
+            out->set(i, j, mapped)
+        }
+        RETURN (out)
+    }
+
+    // ── reductions (ddof-free; statistical corrections live in `stats`) ────────
+    /// The sum of every element; 0.0 for a matrix with no elements.
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   never.
+    METHOD sum() RETURNS float64 {
+        float64 total = 0.0
+        FOR (i, j) IN .data {
+            total = total + .data[i,j]
+        }
+        RETURN (total)
+    }
+
+    /// The arithmetic mean of every element (no ddof correction).
+    ///
+    /// Returns: NaN for a matrix with no elements (0.0 / 0.0).
+    /// Cost:    O(rows · columns).
+    /// Fails:   never.
+    METHOD mean() RETURNS float64 {
+        float64 total = 0.0
+        FOR (i, j) IN .data {
+            total = total + .data[i,j]
+        }
+        RETURN (total / (.data.count INTO float64))
+    }
+
+    /// The smallest element.
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   PANIC IndexOutOfBoundsError when the matrix has no elements.
+    METHOD minimum() RETURNS float64 {
+        float64 lo = .data[0,0]
+        FOR (i, j) IN .data {
+            IF .data[i,j] < lo THEN { lo = .data[i,j] }
+        }
+        RETURN (lo)
+    }
+
+    /// The largest element.
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   PANIC IndexOutOfBoundsError when the matrix has no elements.
+    METHOD maximum() RETURNS float64 {
+        float64 hi = .data[0,0]
+        FOR (i, j) IN .data {
+            IF .data[i,j] > hi THEN { hi = .data[i,j] }
+        }
+        RETURN (hi)
+    }
+
+    /// Whether other has the same shape and every cell is exactly equal.
+    ///
+    /// Approximate (tolerant) comparison is a separate concern for a later phase.
+    ///
+    /// Cost:    O(rows · columns).
+    /// Fails:   never.
+    METHOD equals(REFERENCE Matrix other) RETURNS boolean {
+        IF (.data->dim(0) != other.data->dim(0)) OR (.data->dim(1) != other.data->dim(1)) THEN {
+            RETURN (FALSE)
+        }
+        FOR (i, j) IN .data {
+            IF .data[i,j] != other.data[i,j] THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+}

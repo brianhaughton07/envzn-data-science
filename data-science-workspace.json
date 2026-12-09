@@ -1,0 +1,9 @@
+{
+  "workspace": "data-science",
+  "description": "The pure-Envzn data-science chain, kept as a SEPARATE workspace because it ships as its own bundle (the envzn-data-science repo) rather than as part of the language repo. Build with `epm build data-science`. This is the set §9.4's dogfood run pushes and then installs on a clean machine.",
+  "members": [
+    "AdvancedMath",
+    "stats",
+    "mlearn"
+  ]
+}

@@ -1,0 +1,328 @@
+// Nd.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// Nd.ev — the array-ops layer of AdvancedMath: rank-generic-in-spirit numeric
+// operations over the #31 dense N-D array primitive `float64[,]`, the functional
+// (free-function) companion to the `Matrix` face. This is the "numeric module
+// layer" the primitive defers to (constitution I.J.i(q)): the primitive itself
+// ships whole-array elementwise `+ − *` (Hadamard) but leaves reductions,
+// elementwise `/` and `^`, scalar broadcast, and structural views to a module —
+// this one.
+//
+// V1 scope: **rank-2** `float64[,]` (matrices). The primitive's subscript `a[i,j]`
+// and coordinate iterator `FOR (i,j) IN a` are rank-specific and there is no
+// linear cross-rank element accessor, so genuinely rank-N reductions are not yet
+// expressible; higher-rank tensors are a V2 concern (Data/Tensor). Every consumer
+// in V1 (the `Matrix` face) is rank-2, so this scope is complete for the layer.
+//
+// Layout is column-major (a language constant, I.J.i(p)): axis 0 is contiguous.
+// The coordinate iterator yields in storage order, so the loops here are
+// cache-friendly and free of the W10094 stride advisory.
+MODULE AdvancedMath
+
+NAMESPACE Nd {
+
+    // ── reductions (ddof-free; whole-array → scalar) ──────────────────────────
+    /// The sum, Σ, of every element; 0.0 for an array with no elements.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD sum(REFERENCE float64[,] a) RETURNS float64 {
+        float64 total = 0.0
+        FOR (i, j) IN a {
+            total = total + a[i, j]
+        }
+        RETURN (total)
+    }
+
+    /// The arithmetic mean, Σ / count. (ddof-free; the N−1 correction lives in `stats`.)
+    ///
+    /// Returns: NaN for an array with no elements (0.0 / 0.0).
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD mean(REFERENCE float64[,] a) RETURNS float64 {
+        RETURN (sum(a) / (a.count INTO float64))
+    }
+
+    /// The smallest element.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC IndexOutOfBoundsError when a has no elements.
+    METHOD minimum(REFERENCE float64[,] a) RETURNS float64 {
+        float64 lo = a[0, 0]
+        FOR (i, j) IN a {
+            IF a[i, j] < lo THEN { lo = a[i, j] }
+        }
+        RETURN (lo)
+    }
+
+    /// The largest element.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC IndexOutOfBoundsError when a has no elements.
+    METHOD maximum(REFERENCE float64[,] a) RETURNS float64 {
+        float64 hi = a[0, 0]
+        FOR (i, j) IN a {
+            IF a[i, j] > hi THEN { hi = a[i, j] }
+        }
+        RETURN (hi)
+    }
+
+    /// The product, Π, of every element; 1.0 for an array with no elements.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD product(REFERENCE float64[,] a) RETURNS float64 {
+        float64 acc = 1.0
+        FOR (i, j) IN a {
+            acc = acc * a[i, j]
+        }
+        RETURN (acc)
+    }
+
+    /// Returns a deep, independent copy of a.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD copy(REFERENCE float64[,] a) RETURNS float64[,] {
+        RETURN (a->clone())
+    }
+
+    /// Returns the transpose, a fresh (columns × rows) array with `out[j,i] = a[i,j]`.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD transpose(REFERENCE float64[,] a) RETURNS float64[,] {
+        float64[a->dim(1), a->dim(0)] out
+        FOR (i, j) IN a {
+            out[j, i] = a[i, j]
+        }
+        RETURN (out)
+    }
+
+    /// argmin — the (row, col) subscripts of the smallest element, Fortran
+    /// `MINLOC` style.
+    ///
+    /// A coordinate, never a linear index — a column-major linear index would
+    /// demand layout-decoding and clash with a row-major reader. Ties resolve to
+    /// the first element in column-major storage order (as `MINLOC` does).
+    ///
+    /// Returns: a two-element array, `subs[0]` = axis-0 (row), `subs[1]` = axis-1 (col).
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC IndexOutOfBoundsError when a has no elements.
+    METHOD argMinimum(REFERENCE float64[,] a) RETURNS int64[] {
+        int64 bestI = 0
+        int64 bestJ = 0
+        float64 best = a[0, 0]
+        FOR (i, j) IN a {
+            IF a[i, j] < best THEN {
+                best = a[i, j]
+                bestI = i
+                bestJ = j
+            }
+        }
+        int64[] subs
+        subs[0] = bestI
+        subs[1] = bestJ
+        RETURN (subs)
+    }
+
+    /// argmax — the (row, col) subscripts of the largest element (Fortran `MAXLOC`).
+    ///
+    /// Ties resolve to the first element in column-major storage order.
+    ///
+    /// Returns: a two-element array, `subs[0]` = axis-0 (row), `subs[1]` = axis-1 (col).
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC IndexOutOfBoundsError when a has no elements.
+    METHOD argMaximum(REFERENCE float64[,] a) RETURNS int64[] {
+        int64 bestI = 0
+        int64 bestJ = 0
+        float64 best = a[0, 0]
+        FOR (i, j) IN a {
+            IF a[i, j] > best THEN {
+                best = a[i, j]
+                bestI = i
+                bestJ = j
+            }
+        }
+        int64[] subs
+        subs[0] = bestI
+        subs[1] = bestJ
+        RETURN (subs)
+    }
+
+    /// Returns the cumulative (running) sum, same shape as `a`.
+    ///
+    /// Accumulates in **column-major storage order** (axis 0 fastest) — the
+    /// Fortran-array-consistent traversal.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD cumulativeSum(REFERENCE float64[,] a) RETURNS float64[,] {
+        float64[,] out := zerosLike(a)
+        float64 acc = 0.0
+        FOR (i, j) IN a {
+            acc = acc + a[i, j]
+            out[i, j] = acc
+        }
+        RETURN (out)
+    }
+
+    // ── elementwise, array ⊕ array (shape-conformant; mismatch is a caller defect) ──
+    /// Returns the element-wise sum `a + b`.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC LinearAlgebraError when the shapes differ.
+    METHOD add(REFERENCE float64[,] a, REFERENCE float64[,] b) RETURNS float64[,] {
+        requireSameShape(a, b)
+        RETURN (a + b)
+    }
+    /// Returns the element-wise difference `a − b`.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC LinearAlgebraError when the shapes differ.
+    METHOD subtract(REFERENCE float64[,] a, REFERENCE float64[,] b) RETURNS float64[,] {
+        requireSameShape(a, b)
+        RETURN (a - b)
+    }
+    /// Returns the element-wise (Hadamard) product `a * b`.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC LinearAlgebraError when the shapes differ.
+    METHOD multiply(REFERENCE float64[,] a, REFERENCE float64[,] b) RETURNS float64[,] {
+        requireSameShape(a, b)
+        RETURN (a * b)
+    }
+    /// Returns the element-wise quotient `a / b`.
+    ///
+    /// Returns: IEEE results for a zero divisor (±Inf or NaN), not a fault.
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC LinearAlgebraError when the shapes differ.
+    METHOD divide(REFERENCE float64[,] a, REFERENCE float64[,] b) RETURNS float64[,] {
+        requireSameShape(a, b)
+        float64[,] out := zerosLike(a)
+        FOR (i, j) IN a {
+            out[i, j] = a[i, j] / b[i, j]
+        }
+        RETURN (out)
+    }
+    /// Returns the element-wise power `a ^ b`.
+    ///
+    /// Returns: IEEE results (NaN, ±Inf) where the power has no real value.
+    /// Cost:    O(n) in the element count.
+    /// Fails:   PANIC LinearAlgebraError when the shapes differ.
+    METHOD power(REFERENCE float64[,] a, REFERENCE float64[,] b) RETURNS float64[,] {
+        requireSameShape(a, b)
+        float64[,] out := zerosLike(a)
+        FOR (i, j) IN a {
+            out[i, j] = a[i, j] ^ b[i, j]
+        }
+        RETURN (out)
+    }
+
+    // ── scalar broadcast, array ⊕ scalar (same names, overloaded on the scalar) ──
+    /// Returns `a + k` for every element.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD add(REFERENCE float64[,] a, float64 k) RETURNS float64[,] {
+        float64[,] out := zerosLike(a)
+        FOR (i, j) IN a {
+            out[i, j] = a[i, j] + k
+        }
+        RETURN (out)
+    }
+    /// Returns `a − k` for every element.
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD subtract(REFERENCE float64[,] a, float64 k) RETURNS float64[,] {
+        float64[,] out := zerosLike(a)
+        FOR (i, j) IN a {
+            out[i, j] = a[i, j] - k
+        }
+        RETURN (out)
+    }
+    /// Returns `a * k` for every element (scalar scale).
+    ///
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD multiply(REFERENCE float64[,] a, float64 k) RETURNS float64[,] {
+        float64[,] out := zerosLike(a)
+        FOR (i, j) IN a {
+            out[i, j] = a[i, j] * k
+        }
+        RETURN (out)
+    }
+    /// Returns `a / k` for every element.
+    ///
+    /// Returns: IEEE results for k = 0 (±Inf or NaN), not a fault.
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD divide(REFERENCE float64[,] a, float64 k) RETURNS float64[,] {
+        float64[,] out := zerosLike(a)
+        FOR (i, j) IN a {
+            out[i, j] = a[i, j] / k
+        }
+        RETURN (out)
+    }
+    /// Returns `a ^ k` for every element.
+    ///
+    /// Returns: IEEE results (NaN, ±Inf) where the power has no real value.
+    /// Cost:    O(n) in the element count.
+    /// Fails:   never.
+    METHOD power(REFERENCE float64[,] a, float64 k) RETURNS float64[,] {
+        float64[,] out := zerosLike(a)
+        FOR (i, j) IN a {
+            out[i, j] = a[i, j] ^ k
+        }
+        RETURN (out)
+    }
+
+    /// Returns a fresh same-shape array holding f applied to every element.
+    ///
+    /// Cost:    O(n) calls of f.
+    /// Fails:   never of its own; whatever f raises propagates.
+    METHOD map(REFERENCE float64[,] a, LAMBDA f) RETURNS float64[,] {
+        float64[,] out := zerosLike(a)
+        FOR (i, j) IN a {
+            float64 mapped = f(a[i, j])
+            out[i, j] = mapped
+        }
+        RETURN (out)
+    }
+
+    /// Returns f applied to the single scalar x.
+    ///
+    /// A cleanly-typed higher-order entry — the lambda is invoked with a typed
+    /// parameter, so its exported signature is precise; the cross-module seam
+    /// for `map`-style calls from a consumer.
+    ///
+    /// Fails:   never of its own; whatever f raises propagates.
+    METHOD applyScalar(float64 x, LAMBDA f) RETURNS float64 {
+        float64 r = f(x)
+        RETURN (r)
+    }
+
+    // ── internal ──────────────────────────────────────────────────────────────
+    /// Returns a fresh, zero-filled array with the same shape as `a`.
+    ///
+    /// Centralizes the dim-hoist the runtime ND form requires (a method call
+    /// inside the extent — `float64[a->dim(0), …]` — is unlowerable today, E9039).
+    PRIVATE METHOD zerosLike(REFERENCE float64[,] a) RETURNS float64[,] {
+        int64 rows = a->dim(0)
+        int64 cols = a->dim(1)
+        float64[rows, cols] out
+        RETURN (out)
+    }
+
+    /// Panics with LinearAlgebraError unless a and b share a rank-2 shape (a caller defect).
+    PRIVATE METHOD requireSameShape(REFERENCE float64[,] a, REFERENCE float64[,] b) {
+        IF (a->dim(0) != b->dim(0)) OR (a->dim(1) != b->dim(1)) THEN {
+            PANIC LinearAlgebraError("Nd: array shape mismatch")
+        }
+    }
+}

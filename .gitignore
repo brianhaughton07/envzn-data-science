@@ -1,0 +1,5 @@
+# Build output. Written by docs/build_domain_docs.py; promoted to the repo as .gitignore.
+build/
+/bin/
+/lib/
+.DS_Store

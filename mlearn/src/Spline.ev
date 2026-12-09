@@ -1,0 +1,125 @@
+// Spline.ev — a piecewise-linear (truncated-power, degree 1) basis expansion of a
+// single feature. fit places `numKnots` evenly-spaced interior knots in the data
+// range; apply outputs [x, (x−k₁)₊, …, (x−k_K)₊] (1 + numKnots columns), which lets
+// a linear model bend at each knot.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+CLASS Spline IMPLEMENTS Transform {
+    // The number of interior knots.
+    PRIVATE int32 numKnots
+    // The knot positions (1 × numKnots); a 1 × 1 placeholder until fit.
+    PRIVATE float64[,] knots
+    // Whether fit has run.
+    PRIVATE boolean fitted
+
+    /// Creates an unfitted spline with k interior knots.
+    ///
+    /// Fails:   PANIC MathError when k < 1.
+    INIT(int32 k) {
+        // Stays a PANIC: a constructor has no STATUS slot to return through, so an
+        // invalid knot count cannot be reported as a recoverable failure. Same for
+        // CyclicalEncode's period. If these should be recoverable, the classes need
+        // pipe-XOR factory methods rather than raw CREATE.
+        IF k < 1 THEN {
+            PANIC MathError("Spline: numKnots must be >= 1")
+        }
+        .numKnots = k
+        float64[1, 1] placeholder
+        .knots := placeholder
+        .fitted = FALSE
+    }
+
+    /// State-copy constructor (used by clone).
+    INIT(int32 nk, REFERENCE float64[,] kn, boolean f) {
+        .numKnots = nk
+        .knots := DUPLICATE kn
+        .fitted = f
+    }
+
+    /// Places the knots evenly across the range of x's single column.
+    ///
+    /// Returns: SUCCESS, or a FAILURE.
+    /// Cost:    O(n + numKnots).
+    /// Fails:   STATUS FAILURE when x does not have exactly one column, or has no rows.
+    MODIFY METHOD fit(REFERENCE AdvancedMath::Matrix x) RETURNS STATUS {
+        IF x->columns() != 1 THEN {
+            RETURN (FAILURE("Spline: needs exactly one column"))
+        }
+        int64 n = x->rows()
+        IF n == 0 THEN {
+            RETURN (FAILURE("Spline: fit needs at least one row"))
+        }
+        float64 mn = x->get(0, 0)
+        float64 mx = x->get(0, 0)
+        int64 i = 0
+        WHILE i < n DO {
+            float64 v = x->get(i, 0)
+            IF v < mn THEN {
+                mn = v
+            }
+            IF v > mx THEN {
+                mx = v
+            }
+            i = i + 1
+        }
+        float64[1, .numKnots] kn
+        float64 span = mx - mn
+        int32 j = 0
+        WHILE j < .numKnots DO {
+            float64 frac = (j + 1) INTO float64
+            frac = frac / ((.numKnots + 1) INTO float64)
+            kn[0, j] = mn + (frac * span)
+            j = j + 1
+        }
+        .knots := kn
+        .fitted = TRUE
+        RETURN (SUCCESS)
+    }
+
+    /// Expands x's single column into [x, (x−k₁)₊, …, (x−k_K)₊].
+    ///
+    /// Returns: an n × (1 + numKnots) matrix, or a STATUS.
+    /// Cost:    O(n·numKnots).
+    /// Fails:   STATUS FAILURE when called before fit, or when x does not have exactly one
+    ///          column.
+    METHOD apply(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Matrix result | STATUS s) {
+        IF NOT .fitted THEN {
+            s = FAILURE("Spline: apply called before fit")
+                    RETURN (s)
+        }
+        IF x->columns() != 1 THEN {
+            s = FAILURE("Spline: needs exactly one column")
+            RETURN (s)
+        }
+        int64 n = x->rows()
+        int32 outCols = 1 + .numKnots
+        result := CREATE(n, outCols)
+        int64 i = 0
+        WHILE i < n DO {
+            float64 xv = x->get(i, 0)
+            result->set(i, 0, xv)
+            int32 j = 0
+            WHILE j < .numKnots DO {
+                float64 d = xv - .knots[0, j]
+                IF d < 0.0 THEN {
+                    d = 0.0
+                }
+                result->set(i, j + 1, d)
+                j = j + 1
+            }
+            i = i + 1
+        }
+        RETURN (result)
+    }
+
+    /// Deep copy (for Pipeline's Array[Transform]).
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS Spline {
+        RETURN (CREATE(.numKnots, .knots, .fitted))
+    }
+}

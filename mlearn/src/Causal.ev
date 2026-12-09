@@ -1,0 +1,81 @@
+// Causal.ev — the mlearn.causal submodule (build-spec §5): econometrics that is
+// general social-science material, not finance. weightedOls is inverse-probability
+// / grouped-data weighting; ovb is omitted-variable bias. (saturated — all dummies
+// + interactions — is a later slice.)
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+NAMESPACE Causal {
+    /// Fits weighted least squares: minimizes Σ wᵢ(yᵢ − xᵢβ)². Solved by √wᵢ-row-scaling
+    /// the design and running lstsq (§7.1 — still no inverse); the returned LinearFit
+    /// carries the UNSCALED design + residuals so predict/coefficients read in the
+    /// original space.
+    ///
+    /// Returns: the LinearFit, or a STATUS.
+    /// Cost:    O(n·k) to scale, plus one lstsq (two dgelsd calls).
+    /// Fails:   STATUS FAILURE when y's or weights' length differs from x's rows, a weight
+    ///          is negative, NaN or infinite, or the SVD does not converge;
+    ///          PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD weightedOls(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, REFERENCE AdvancedMath::Vector weights, boolean fitIntercept) RETURNS (LinearFit result | STATUS s) {
+        int64 n = x->rows()
+        IF (y->length() != n) OR (weights->length() != n) THEN {
+            s = FAILURE("weightedOls: X rows, y, and weights lengths must match")
+            RETURN (s)
+        }
+        float64[,] design := Models.buildDesign(x, fitIntercept)
+        int64 k = design->dim(1)
+        float64[n, k] scaledD
+        float64[n, 1] scaledY
+        int64 i = 0
+        WHILE i < n DO {
+            float64 w = weights->get(i)
+            // Written so a NaN fails too; a non-finite weight would reach LAPACK as an
+            // illegal argument.
+            IF (NOT Math.isFinite(w)) OR (w < 0.0) THEN {
+                s = FAILURE("weightedOls: weights must be finite and non-negative")
+                RETURN (s)
+            }
+            float64 sw = AdvancedMath::LinearAlgebra.squareRoot(w)
+            int64 j = 0
+            WHILE j < k DO {
+                scaledD[i, j] = design[i, j] * sw
+                j = j + 1
+            }
+            scaledY[i, 0] = y->get(i) * sw
+            i = i + 1
+        }
+        IF AdvancedMath::LinearAlgebra.lstsq(scaledD, scaledY) THEN {
+            float64[,] beta := $=
+            result := Models.assemble(design, beta, y, fitIntercept)
+            RETURN (result)
+        }
+        ELSE {
+            s = FAILURE("weightedOls: lstsq did not converge")
+            RETURN (s)
+        }
+    }
+    /// Fits weighted OLS with an intercept (the default).
+    ///
+    /// Fails:   as weightedOls(x, y, weights, TRUE).
+    METHOD weightedOls(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, REFERENCE AdvancedMath::Vector weights) RETURNS (LinearFit result | STATUS s) {
+        IF weightedOls(x, y, weights, TRUE) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+
+    /// Omitted-variable bias on coefficient `j`: βⱼ from the short (omitting) model minus
+    /// βⱼ from the long (including) model.
+    ///
+    /// Expects: both fits index the coefficient of interest at the same `j`.
+    /// Cost:    O(k) — materializes both coefficient vectors.
+    /// Fails:   PANIC IndexOutOfBoundsError when j is outside either fit's coefficients.
+    METHOD ovb(REFERENCE LinearFit shortFit, REFERENCE LinearFit longFit, int32 j) RETURNS float64 {
+        RETURN (shortFit->coefficients()->get(j) - longFit->coefficients()->get(j))
+    }
+}

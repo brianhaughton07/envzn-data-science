@@ -1,0 +1,162 @@
+// Pipeline.ev — composition of Transforms (spec §5: `Pipeline = Transform`).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A Pipeline IS a Transform, so it composes with itself: a Pipeline may be a step
+// of another Pipeline, and anything accepting a Transform accepts a Pipeline.
+//
+// `fit` runs each step on its PREDECESSORS' OUTPUT, not on the raw X — step i
+// learns from what steps 0..i-1 actually produce. Fitting every step on the raw X
+// would be quietly wrong for any chain that changes the data before the next step
+// learns from it (Standardize -> Spline is the obvious case).
+//
+// Steps are stored by COPY (`appendCopy`, which the Cloneable bound on Transform
+// makes available), so a Pipeline owns its steps: fitting the pipeline cannot
+// mutate a transform the caller still holds a handle to.
+MODULE mlearn
+
+CLASS Pipeline IMPLEMENTS Transform {
+    // The steps, owned copies, in run order.
+    PRIVATE Array[Transform] steps
+
+    /// Creates an empty pipeline (the identity).
+    INIT() {
+        .steps := CREATE()
+    }
+
+    /// Appends a deep copy of t as the last step. Steps run in insertion order.
+    ///
+    /// Returns: SUCCESS.
+    /// Cost:    O(1) amortized, plus the copy.
+    /// Fails:   never.
+    MODIFY METHOD add(REFERENCE Transform t) RETURNS STATUS {
+        RETURN (.steps->appendCopy(t))
+    }
+
+    /// How many steps the pipeline holds.
+    ///
+    /// Fails:   never.
+    METHOD size() RETURNS int64 {
+        RETURN (.steps->size())
+    }
+
+    /// Fits every step in order, each on the output of the ones before it.
+    ///
+    /// Returns: SUCCESS (an empty pipeline fits trivially), or a FAILURE.
+    /// Cost:    one fit and one apply per step.
+    /// Fails:   STATUS FAILURE when a step's fit or apply fails: "Pipeline: step <i> fit
+    ///          failed: <the step's message>" (or "apply failed"), so the caller learns
+    ///          both where and why.
+    MODIFY METHOD fit(REFERENCE AdvancedMath::Matrix x) RETURNS STATUS {
+        int64 nsteps = .steps->size()
+        IF nsteps > 0 THEN {
+            MUTABLE REFERENCE Transform first =@ .steps[0]
+            STATUS f0 = first->fit(x)
+            IF f0 IS FAILURE THEN {
+                RETURN (FAILURE(("Pipeline: step 0 fit failed: $1")->format(messageOf(f0))))
+            }
+            IF first->apply(x) THEN {
+                AdvancedMath::Matrix current := $RETURNED
+                int64 i = 1
+                WHILE i < nsteps DO {
+                    MUTABLE REFERENCE Transform step =@ .steps[i]
+                    STATUS fi = step->fit(current)
+                    IF fi IS FAILURE THEN {
+                        RETURN (FAILURE(("Pipeline: step $1 fit failed: $2")->format(i, messageOf(fi))))
+                    }
+                    IF step->apply(current) THEN {
+                        AdvancedMath::Matrix next := $RETURNED
+                        current := next
+                    }
+                    ELSE {
+                        String why := $ERR_MESSAGE
+                        RETURN (FAILURE(("Pipeline: step $1 apply failed: $2")->format(i, why)))
+                    }
+                    i = i + 1
+                }
+            }
+            ELSE {
+                String why := $ERR_MESSAGE
+                RETURN (FAILURE(("Pipeline: step 0 apply failed: $1")->format(why)))
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// The message a step's FAILURE carries ("" for any other STATUS).
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD messageOf(STATUS st) RETURNS String {
+        String captured = ""
+        MATCH st {
+            WHEN SUCCESS:              { captured = "" }
+            WHEN FAILURE(msg):         { captured := msg }
+            WHEN PARTIAL_SUCCESS(msg): { captured = "" }
+        }
+        RETURN (captured)
+    }
+
+    /// Applies every step in order. An empty pipeline is the IDENTITY — not an error of
+    /// any severity, so neither a PANIC nor a FAILURE.
+    ///
+    /// The `scale(1.0)` in the empty case is the ONLY place mlearn materializes a copy of
+    /// a Matrix, and it is unavoidable rather than careless: a class parameter arrives as
+    /// `const _ev_unique<T>&`, so there is nothing to move from and no way to hand back
+    /// the caller's own Matrix as an owning return. Avoiding Matrix copies is a
+    /// deliberate strategy (Matrix is expensive to copy and is deliberately NOT Cloneable
+    /// — that is why Fitted classes store `float64[,]`), so note what this costs and where
+    /// it does NOT apply: a NON-empty pipeline copies nothing. Step 0's `apply` allocates
+    /// its output regardless, and every later result is MOVED into `current`, never
+    /// cloned.
+    ///
+    /// Returns: the transformed matrix (a copy of x when empty), or a STATUS.
+    /// Fails:   STATUS FAILURE when a step's apply fails: "Pipeline: step <i> apply
+    ///          failed: <the step's message>".
+    METHOD apply(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Matrix result | STATUS s) {
+        int64 nsteps = .steps->size()
+        IF nsteps == 0 THEN {
+            result := x->scale(1.0)
+            RETURN (result)
+        }
+        REFERENCE Transform first =@ .steps[0]
+        IF first->apply(x) THEN { result := $RETURNED }
+        ELSE {
+            String why := $ERR_MESSAGE
+            s = FAILURE(("Pipeline: step 0 apply failed: $1")->format(why))
+            RETURN (s)
+        }
+        int64 i = 1
+        WHILE i < nsteps DO {
+            REFERENCE Transform step =@ .steps[i]
+            IF step->apply(result) THEN {
+                AdvancedMath::Matrix next := $RETURNED
+                result := next
+            }
+            ELSE {
+                String why := $ERR_MESSAGE
+                s = FAILURE(("Pipeline: step $1 apply failed: $2")->format(i, why))
+                RETURN (s)
+            }
+            i = i + 1
+        }
+        RETURN (result)
+    }
+
+    /// Deep copy — each step is cloned, so the copy shares no fitted state.
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS Pipeline {
+        Pipeline copy := CREATE()
+        int64 nsteps = .steps->size()
+        int64 i = 0
+        WHILE i < nsteps DO {
+            REFERENCE Transform step =@ .steps[i]
+            Transform duplicated := step->clone()
+            $? := copy->add(duplicated)
+            i = i + 1
+        }
+        RETURN (copy)
+    }
+}

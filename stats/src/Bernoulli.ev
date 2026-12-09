@@ -1,0 +1,107 @@
+// Bernoulli.ev — a single trial: 1 with probability p, 0 with probability 1−p.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS Bernoulli IMPLEMENTS Distribution {
+    // The success probability p, in [0, 1].
+    PRIVATE float64 prob
+
+    /// Creates Bernoulli(p).
+    ///
+    /// Fails:   PANIC MathError when p is NaN or outside [0, 1].
+    INIT(float64 p) {
+        IF Math.isNaN(p) OR (p < 0.0) OR (p > 1.0) THEN {
+            PANIC MathError("Bernoulli: p must be in [0, 1]")
+        }
+        .prob = p
+    }
+
+    /// The Bernoulli mass: 1 − p at 0, p at 1, 0 at every other x (a fraction
+    /// included).
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        IF x == 0.0 THEN {
+            RETURN (1.0 - .prob)
+        }
+        IF x == 1.0 THEN {
+            RETURN (.prob)
+        }
+        RETURN (0.0)
+    }
+    /// The Bernoulli CDF at k = ⌊x⌋: 0 for k < 0, 1 − p at k = 0, 1 for k ≥ 1.
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        float64 k = Math.floor(x)
+        IF k < 0.0 THEN {
+            RETURN (0.0)
+        }
+        IF k == 0.0 THEN {
+            RETURN (1.0 - .prob)
+        }
+        RETURN (1.0)
+    }
+    /// The Bernoulli quantile: 0 when p ≤ 1 − prob, else 1.
+    ///
+    /// Fails:   PANIC MathError when p is NaN or outside [0, 1].
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p < 0.0) OR (p > 1.0) THEN {
+            PANIC MathError("Bernoulli.quantile: p must be in [0, 1]")
+        }
+        IF p <= (1.0 - .prob) THEN {
+            RETURN (0.0)
+        }
+        RETURN (1.0)
+    }
+    /// The mean p.
+    ///
+    /// Fails:   never.
+    METHOD mean() RETURNS float64 {
+        RETURN (.prob)
+    }
+    /// The variance p(1−p).
+    ///
+    /// Fails:   never.
+    METHOD variance() RETURNS float64 {
+        RETURN (.prob * (1.0 - .prob))
+    }
+    /// Draws n variates: 1 when uniform() < p, else 0.
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector out := CREATE(n)
+        int32 i = 0
+        WHILE i < n DO {
+            float64 v = 0.0
+            IF r->uniform() < .prob THEN {
+                v = 1.0
+            }
+            out->set(i, v)
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

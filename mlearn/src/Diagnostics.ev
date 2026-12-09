@@ -1,0 +1,297 @@
+// Diagnostics.ev — inference about a fitted model. coefStdErrors gives BOTH the
+// conventional σ̂²(XᵀX)⁻¹ standard errors and the heteroskedasticity-robust White
+// (HC0) sandwich (build-spec §7.4 — never hard-code the homoskedastic form).
+// Forming (XᵀX)⁻¹ here is the coefficient *covariance*, not the OLS solve, so it
+// is not the §7.1 inverse prohibition.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+NAMESPACE Diagnostics {
+    /// Per-coefficient standard errors. robust=FALSE → conventional σ̂²(XᵀX)⁻¹
+    /// (σ̂² = RSS/(n−k)); robust=TRUE → White HC0 sandwich (XᵀX)⁻¹(Σ eᵢ²xᵢxᵢᵀ)(XᵀX)⁻¹.
+    ///
+    /// Returns: the k standard errors, intercept first when present, or a STATUS.
+    /// Cost:    one k × k inverse (dgetrf + dgetri), plus O(n·k²) for XᵀX (and again for
+    ///          the robust meat).
+    /// Fails:   STATUS FAILURE when the residual dof n − k is not positive (both forms),
+    ///          XᵀX is singular, or a variance estimate comes out negative (rounding in a
+    ///          numerically singular design).
+    METHOD coefStdErrors(REFERENCE LinearFit fitted, boolean robust) RETURNS (AdvancedMath::Vector result | STATUS s) {
+        float64[,] design := fitted->designMatrix()
+        float64[,] resid := fitted->residualColumn()
+        int64 n = design->dim(0)
+        int64 k = design->dim(1)
+        // σ̂² divides by n − k. The robust form does not, but at n ≤ k the residuals are
+        // identically zero and its sandwich reports standard errors of 0 — no inference
+        // is possible from a fit with no residual dof, in either form.
+        IF fitted->residualDof() <= 0 THEN {
+            s = FAILURE("coefStdErrors: residual degrees of freedom must be positive (n > k)")
+            RETURN (s)
+        }
+        float64[,] xt := AdvancedMath::Nd.transpose(design)
+        float64[,] xtx := AdvancedMath::LinearAlgebra.matmul(xt, design)
+        IF AdvancedMath::LinearAlgebra.inv(xtx) THEN {
+            float64[,] xtxinv := $=
+            AdvancedMath::Vector se := CREATE(k)
+            IF robust THEN {
+                // meat = Xᵀ diag(e²) X
+                float64[k, k] meat
+                int64 a = 0
+                WHILE a < k DO {
+                    int64 b = 0
+                    WHILE b < k DO {
+                        float64 acc = 0.0
+                        int64 i = 0
+                        WHILE i < n DO {
+                            float64 e = resid[i, 0]
+                            acc = acc + (design[i, a] * design[i, b] * e * e)
+                            i = i + 1
+                        }
+                        meat[a, b] = acc
+                        b = b + 1
+                    }
+                    a = a + 1
+                }
+                float64[,] tmp := AdvancedMath::LinearAlgebra.matmul(xtxinv, meat)
+                float64[,] cov := AdvancedMath::LinearAlgebra.matmul(tmp, xtxinv)
+                int64 j = 0
+                WHILE j < k DO {
+                    IF cov[j, j] < 0.0 THEN {
+                        s = FAILURE("coefStdErrors: negative variance estimate")
+                        RETURN (s)
+                    }
+                    se->set(j, AdvancedMath::LinearAlgebra.squareRoot(cov[j, j]))
+                    j = j + 1
+                }
+            }
+            ELSE {
+                float64 rss = 0.0
+                int64 i = 0
+                WHILE i < n DO {
+                    float64 e = resid[i, 0]
+                    rss = rss + (e * e)
+                    i = i + 1
+                }
+                float64 sigma2 = rss / (fitted->residualDof() INTO float64)
+                int64 j = 0
+                WHILE j < k DO {
+                    float64 variance = sigma2 * xtxinv[j, j]
+                    IF variance < 0.0 THEN {
+                        s = FAILURE("coefStdErrors: negative variance estimate")
+                        RETURN (s)
+                    }
+                    se->set(j, AdvancedMath::LinearAlgebra.squareRoot(variance))
+                    j = j + 1
+                }
+            }
+            result := se
+            RETURN (result)
+        }
+        ELSE {
+            s = FAILURE("coefStdErrors: XtX is singular")
+            RETURN (s)
+        }
+    }
+    /// Conventional standard errors (robust = FALSE).
+    ///
+    /// Fails:   as coefStdErrors(fitted, FALSE).
+    METHOD coefStdErrors(REFERENCE LinearFit fitted) RETURNS (AdvancedMath::Vector result | STATUS s) {
+        IF coefStdErrors(fitted, FALSE) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+
+    /// Per-coefficient t-statistics βⱼ / se(βⱼ) (conventional SEs). The residual dof
+    /// (§7.3, n−k) is what a caller feeds `stats.StudentT` for the p-values.
+    ///
+    /// Returns: the k statistics, or a STATUS; ±Inf or NaN where a standard error is 0.
+    /// Fails:   as coefStdErrors(fitted, FALSE).
+    METHOD coefZScores(REFERENCE LinearFit fitted) RETURNS (AdvancedMath::Vector result | STATUS s) {
+        AdvancedMath::Vector beta := fitted->coefficients()
+        AdvancedMath::Vector se = EMPTY
+        IF coefStdErrors(fitted, FALSE) THEN { se := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        int64 k = beta->length()
+        AdvancedMath::Vector z := CREATE(k)
+        int64 j = 0
+        WHILE j < k DO {
+            z->set(j, beta->get(j) / se->get(j))
+            j = j + 1
+        }
+        result := z
+        RETURN (result)
+    }
+
+    /// Variance inflation factor per predictor: VIFⱼ = 1/(1 − R²ⱼ), where R²ⱼ is from
+    /// regressing column j of X (with an intercept) on the other columns. VIF ≈ 1 means
+    /// no collinearity; large VIF flags a near-linear dependence.
+    ///
+    /// Returns: the p VIFs, or a STATUS; +Inf (or a huge value) for a column that is an
+    ///          exact linear function of the others, and +Inf for a constant column (it
+    ///          is collinear with the intercept).
+    /// Cost:    p OLS fits.
+    /// Fails:   STATUS FAILURE when x has fewer than 2 predictors, or an OLS fit fails.
+    METHOD vif(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Vector result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        IF p < 2 THEN {
+            s = FAILURE("vif: need at least 2 predictors")
+            RETURN (s)
+        }
+        AdvancedMath::Vector out := CREATE(p)
+        int64 target = 0
+        WHILE target < p DO {
+            AdvancedMath::Matrix others := CREATE(n, p - 1)
+            AdvancedMath::Vector targetCol := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                int32 oc = 0
+                int64 j = 0
+                WHILE j < p DO {
+                    IF j == target THEN {
+                        targetCol->set(i, x->get(i, j))
+                    }
+                    ELSE {
+                        others->set(i, oc, x->get(i, j))
+                        oc = oc + 1
+                    }
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            LinearFit fit = EMPTY
+            IF Models.ols(others, targetCol) THEN { fit := $= }
+            ELSE {
+                s = FAILURE($!)
+                RETURN (s)
+            }
+            AdvancedMath::Vector resid := fit->residuals()
+            float64 mean = 0.0
+            int64 mi = 0
+            WHILE mi < n DO {
+                mean = mean + targetCol->get(mi)
+                mi = mi + 1
+            }
+            mean = mean / (n INTO float64)
+            float64 rss = 0.0
+            float64 tss = 0.0
+            int64 kk = 0
+            WHILE kk < n DO {
+                float64 e = resid->get(kk)
+                rss = rss + (e * e)
+                float64 dm = targetCol->get(kk) - mean
+                tss = tss + (dm * dm)
+                kk = kk + 1
+            }
+            IF tss == 0.0 THEN {
+                // A constant column has no variance to explain: R² is 0/0. It is exactly
+                // collinear with the intercept, so its VIF is +Inf, not NaN.
+                float64 zero = 0.0
+                out->set(target, 1.0 / zero)
+            }
+            ELSE {
+                float64 r2 = 1.0 - (rss / tss)
+                out->set(target, 1.0 / (1.0 - r2))
+            }
+            target = target + 1
+        }
+        result := out
+        RETURN (result)
+    }
+
+    /// Nested-model F-statistic testing whether the coefficients at the `group` indices
+    /// are jointly zero: F = ((RSS_r − RSS_u)/q) / (RSS_u/(n−k)), where the restricted
+    /// model drops the group columns. For a single index this is the squared
+    /// t-statistic. (Feed F + dof (q, n−k) to stats.F for the p-value.)
+    ///
+    /// Expects: group holds distinct coefficient indices in [0, k) — index 0 is the
+    ///          intercept when the fit has one.
+    /// Returns: F, or a STATUS; +Inf or NaN when RSS_u is 0.
+    /// Cost:    O(n·k·q) to build the restricted design, plus one lstsq.
+    /// Fails:   STATUS FAILURE when the group size is outside [1, k−1], the residual dof
+    ///          n − k is not positive, or the restricted lstsq does not converge; PANIC IndexOutOfBoundsError when group holds a
+    ///          duplicate or out-of-range index.
+    METHOD groupFstat(REFERENCE LinearFit fitted, REFERENCE int32[] group) RETURNS (float64 result | STATUS s) {
+        float64[,] design := fitted->designMatrix()
+        float64[,] resid := fitted->residualColumn()
+        int64 n = design->dim(0)
+        int64 k = design->dim(1)
+        int64 q = group.length
+        IF (q < 1) OR (q >= k) THEN {
+            s = FAILURE("groupFstat: group size must be in [1, k-1]")
+            RETURN (s)
+        }
+        // The F denominator is RSS_u / (n − k).
+        IF fitted->residualDof() <= 0 THEN {
+            s = FAILURE("groupFstat: residual degrees of freedom must be positive (n > k)")
+            RETURN (s)
+        }
+        // reconstruct y = design·coef + residual; unrestricted RSS
+        AdvancedMath::Vector coef := fitted->coefficients()
+        float64[n, 1] yMat
+        float64 rssU = 0.0
+        int64 i = 0
+        WHILE i < n DO {
+            float64 e = resid[i, 0]
+            float64 fitv = 0.0
+            int64 j = 0
+            WHILE j < k DO {
+                fitv = fitv + (design[i, j] * coef->get(j))
+                j = j + 1
+            }
+            yMat[i, 0] = fitv + e
+            rssU = rssU + (e * e)
+            i = i + 1
+        }
+        // restricted design: keep the columns NOT in the group
+        int64 kr = k - q
+        float64[n, kr] rdesign
+        int32 rc = 0
+        int64 jj = 0
+        WHILE jj < k DO {
+            boolean inGroup = FALSE
+            int64 gi = 0
+            WHILE gi < q DO {
+                IF group[gi] == jj THEN {
+                    inGroup = TRUE
+                }
+                gi = gi + 1
+            }
+            IF NOT inGroup THEN {
+                int64 ii = 0
+                WHILE ii < n DO {
+                    rdesign[ii, rc] = design[ii, jj]
+                    ii = ii + 1
+                }
+                rc = rc + 1
+            }
+            jj = jj + 1
+        }
+        IF AdvancedMath::LinearAlgebra.lstsq(rdesign, yMat) THEN {
+            float64[,] beta := $=
+            float64[,] fittedR := AdvancedMath::LinearAlgebra.matmul(rdesign, beta)
+            float64 rssR = 0.0
+            int64 ri = 0
+            WHILE ri < n DO {
+                float64 er = yMat[ri, 0] - fittedR[ri, 0]
+                rssR = rssR + (er * er)
+                ri = ri + 1
+            }
+            result := ((rssR - rssU) / (q INTO float64)) / (rssU / ((n - k) INTO float64))
+            RETURN (result)
+        }
+        ELSE {
+            s = FAILURE("groupFstat: restricted lstsq did not converge")
+            RETURN (s)
+        }
+    }
+}

@@ -1,0 +1,333 @@
+// statstest / Main.ev — stats module regression (evTest). Distributions,
+// descriptive stats, and inference, including the Bible golden fixtures.
+// Expected output: `statstest ok`
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE statstest
+
+CLASS Main IMPLEMENTS TaskStarter {
+
+    METHOD start() RETURNS STATUS {
+        evTest::TestRunner r := CREATE()
+
+        r->beginSection("Normal distribution")
+        stats::Normal nd := CREATE(0.0, 1.0)
+        r->expectFloat("N(0,1).cdf(0)=0.5", nd->cdf(0.0), 0.5, 0.0000001)
+        r->expectFloat("N(0,1).cdf(1.96)=0.975", nd->cdf(1.959963984540054), 0.975, 0.0000001)
+        r->expectFloat("N(0,1).quantile(0.975)=1.96", nd->quantile(0.975), 1.959963984540054, 0.000001)
+        r->expectFloat("N(0,1).mean", nd->mean(), 0.0, 0.0)
+        r->expectFloat("N(0,1).variance", nd->variance(), 1.0, 0.0)
+        r->expectFloat("N(0,1).pdf(0)=1/sqrt(2pi)", nd->pdfOrPmf(0.0), 0.3989422804014327, 0.0000001)
+        stats::Normal nd2 := CREATE(2.0, 3.0)
+        r->expectFloat("N(2,3).cdf(2)=0.5", nd2->cdf(2.0), 0.5, 0.0000001)
+        r->expectFloat("N(2,3).mean", nd2->mean(), 2.0, 0.0)
+        r->expectFloat("N(2,3).variance", nd2->variance(), 9.0, 0.0)
+
+        r->beginSection("Binomial + Red Sox golden fixture")
+        stats::Binomial bn := CREATE(162, 0.5)
+        r->expectFloat("Binom(162,.5).mean=81", bn->mean(), 81.0, 0.0)
+        r->expectFloat("Binom(162,.5).variance=40.5", bn->variance(), 40.5, 0.0)
+        // Exact small binomial: Binom(4,.5).pmf(2)=6/16; cdf(2)=(1+4+6)/16.
+        stats::Binomial b4 := CREATE(4, 0.5)
+        r->expectFloat("Binom(4,.5).pmf(2)=0.375", b4->pdfOrPmf(2.0), 0.375, 0.0000001)
+        r->expectFloat("Binom(4,.5).pmf(0)=0.0625", b4->pdfOrPmf(0.0), 0.0625, 0.0000001)
+        r->expectFloat("Binom(4,.5).cdf(2)=0.6875", b4->cdf(2.0), 0.6875, 0.0000001)
+        r->expectFloat("Binom(4,.5).cdf(4)=1.0", b4->cdf(4.0), 1.0, 0.0)
+        r->expectFloat("Binom(162,.5).quantile(0.5)=81", bn->quantile(0.5), 81.0, 0.0)
+
+        r->beginSection("Descriptive stats")
+        // v = [2,4,4,4,6]: mean 4, unbiased var 2, stdError sqrt(2/5).
+        AdvancedMath::Vector v := CREATE(5)
+        v->set(0, 2.0)
+        v->set(1, 4.0)
+        v->set(2, 4.0)
+        v->set(3, 4.0)
+        v->set(4, 6.0)
+        r->expectFloat("sampleMean", stats::Descriptive.sampleMean(v), 4.0, 0.0000001)
+        r->expectFloat("sampleVariance(ddof=1)", stats::Descriptive.sampleVariance(v), 2.0, 0.0000001)
+        r->expectFloat("sampleVariance(ddof=0)", stats::Descriptive.sampleVariance(v, 0), 1.6, 0.0000001)
+        r->expectFloat("stdError=sqrt(0.4)", stats::Descriptive.stdError(v), 0.6324555320336759, 0.0000001)
+
+        r->beginSection("Inference — 90% CI (Red Sox) + t-test")
+        // Red Sox 90% CI: 81 +/- z_.95 * 6.363961 -> ~[70.53, 91.47] (Bible [70.5,91.5]).
+        float64 lo, float64 hi := stats::Inference.confidenceInterval(81.0, 6.363961030678928, 0.90)
+        r->expectFloat("Red Sox 90% CI lower ~70.5", lo, 70.53, 0.05)
+        r->expectFloat("Red Sox 90% CI upper ~91.5", hi, 91.47, 0.05)
+        // t-based CI (small sample): estimate 10, se 2, 95%, dof 9 -> t*=2.2622.
+        float64 tlo, float64 thi := stats::Inference.confidenceInterval(10.0, 2.0, 0.95, 9)
+        r->expectFloat("t-CI(dof=9) lower", tlo, 5.475685674518017, 0.000001)
+        r->expectFloat("t-CI(dof=9) upper", thi, 14.524314325481983, 0.000001)
+
+        // t-test of v vs mu0=4 (== mean): t=0, p=1.
+        stats::TestResult tr = stats::Inference.tTest(v, 4.0)
+        r->expectFloat("t-test t (mean==mu0)", tr.statistic, 0.0, 0.0000001)
+        r->expectFloat("t-test p (t=0)", tr.pvalue, 1.0, 0.0000001)
+        r->expectFloat("t-test dof", tr.dof, 4.0, 0.0)
+        // t-test of v vs mu0=2: t = 2 / sqrt(0.4) = 3.162, dof 4 -> p ~ 0.034.
+        stats::TestResult tr2 = stats::Inference.tTest(v, 2.0)
+        r->expectBool("t-test vs 2: t>3", tr2.statistic > 3.0, TRUE)
+        r->expectBool("t-test vs 2: p<0.05", tr2.pvalue < 0.05, TRUE)
+
+        r->beginSection("Distribution zoo (Uniform/Exponential/Bernoulli/Geometric/Poisson)")
+        stats::Uniform unif := CREATE(0.0, 10.0)
+        r->expectFloat("Uniform(0,10).mean=5", unif->mean(), 5.0, 0.0)
+        r->expectFloat("Uniform(0,10).variance", unif->variance(), 8.333333333333334, 0.0000001)
+        r->expectFloat("Uniform(0,10).cdf(5)=0.5", unif->cdf(5.0), 0.5, 0.0000001)
+        r->expectFloat("Uniform(0,10).pdf(5)=0.1", unif->pdfOrPmf(5.0), 0.1, 0.0000001)
+        r->expectFloat("Uniform(0,10).quantile(0.5)=5", unif->quantile(0.5), 5.0, 0.0000001)
+
+        stats::Exponential expo := CREATE(2.0)
+        r->expectFloat("Exp(2).mean=0.5", expo->mean(), 0.5, 0.0000001)
+        r->expectFloat("Exp(2).variance=0.25", expo->variance(), 0.25, 0.0000001)
+        r->expectFloat("Exp(2).cdf(0.5)=1-e^-1", expo->cdf(0.5), 0.6321205588285577, 0.0000001)
+        r->expectFloat("Exp(2).quantile(0.5)=ln2/2", expo->quantile(0.5), 0.34657359027997264, 0.0000001)
+        r->expectFloat("Exp(2).pdf(0)=2", expo->pdfOrPmf(0.0), 2.0, 0.0000001)
+
+        stats::Bernoulli bern := CREATE(0.3)
+        r->expectFloat("Bern(0.3).mean=0.3", bern->mean(), 0.3, 0.0000001)
+        r->expectFloat("Bern(0.3).variance=0.21", bern->variance(), 0.21, 0.0000001)
+        r->expectFloat("Bern(0.3).pmf(1)=0.3", bern->pdfOrPmf(1.0), 0.3, 0.0000001)
+        r->expectFloat("Bern(0.3).cdf(0)=0.7", bern->cdf(0.0), 0.7, 0.0000001)
+
+        stats::Geometric geom := CREATE(0.5)
+        r->expectFloat("Geom(0.5).mean=2", geom->mean(), 2.0, 0.0000001)
+        r->expectFloat("Geom(0.5).variance=2", geom->variance(), 2.0, 0.0000001)
+        r->expectFloat("Geom(0.5).pmf(1)=0.5", geom->pdfOrPmf(1.0), 0.5, 0.0000001)
+        r->expectFloat("Geom(0.5).pmf(2)=0.25", geom->pdfOrPmf(2.0), 0.25, 0.0000001)
+        r->expectFloat("Geom(0.5).cdf(2)=0.75", geom->cdf(2.0), 0.75, 0.0000001)
+        r->expectFloat("Geom(0.5).quantile(0.6)=2", geom->quantile(0.6), 2.0, 0.0)
+
+        stats::Poisson pois := CREATE(3.0)
+        r->expectFloat("Pois(3).mean=3", pois->mean(), 3.0, 0.0)
+        r->expectFloat("Pois(3).variance=3", pois->variance(), 3.0, 0.0)
+        r->expectFloat("Pois(3).pmf(0)=e^-3", pois->pdfOrPmf(0.0), 0.04978706836786394, 0.0000001)
+        r->expectFloat("Pois(3).pmf(3)", pois->pdfOrPmf(3.0), 0.22404180765538775, 0.0000001)
+        r->expectFloat("Pois(3).cdf(3)", pois->cdf(3.0), 0.6472318887822313, 0.0000001)
+
+        r->beginSection("Correlation + covariance (pearson/spearman/covarianceMatrix)")
+        AdvancedMath::Vector px := CREATE(4)
+        px->set(0, 1.0)
+        px->set(1, 2.0)
+        px->set(2, 3.0)
+        px->set(3, 4.0)
+        AdvancedMath::Vector py := CREATE(4)
+        py->set(0, 1.0)
+        py->set(1, 3.0)
+        py->set(2, 2.0)
+        py->set(3, 5.0)
+        r->expectFloat("pearson(x,x)=1", stats::Descriptive.pearson(px, px), 1.0, 0.0000001)
+        r->expectFloat("pearson(x,y)=0.8315", stats::Descriptive.pearson(px, py), 0.8315218406202999, 0.0000001)
+        r->expectFloat("pearson^2 = r^2 fixture", stats::Descriptive.pearson(px, py) * stats::Descriptive.pearson(px, py), 0.6914285714285714, 0.0000001)
+        r->expectFloat("spearman(x,y)=0.8", stats::Descriptive.spearman(px, py), 0.8, 0.0000001)
+        AdvancedMath::Matrix cxA := CREATE(4, 2)
+        cxA->set(0, 0, 1.0)
+        cxA->set(0, 1, 1.0)
+        cxA->set(1, 0, 2.0)
+        cxA->set(1, 1, 3.0)
+        cxA->set(2, 0, 3.0)
+        cxA->set(2, 1, 2.0)
+        cxA->set(3, 0, 4.0)
+        cxA->set(3, 1, 5.0)
+        AdvancedMath::Matrix cov := stats::Descriptive.covarianceMatrix(cxA)
+        r->expectFloat("cov[0,0]=var(x)=5/3", cov->get(0, 0), 1.6666666666666667, 0.0000001)
+        r->expectFloat("cov[1,1]=var(y)=8.75/3", cov->get(1, 1), 2.9166666666666665, 0.0000001)
+        r->expectFloat("cov[0,1]=5.5/3", cov->get(0, 1), 1.8333333333333333, 0.0000001)
+        r->expectFloat("cov symmetric [1,0]", cov->get(1, 0), 1.8333333333333333, 0.0000001)
+
+        r->beginSection("Tests — two-sample t, F-test, taxi Bayes fixture")
+        AdvancedMath::Vector tsa := CREATE(3)
+        tsa->set(0, 1.0)
+        tsa->set(1, 2.0)
+        tsa->set(2, 3.0)
+        AdvancedMath::Vector tsb := CREATE(3)
+        tsb->set(0, 1.0)
+        tsb->set(1, 2.0)
+        tsb->set(2, 3.0)
+        stats::TestResult tr3 = stats::Inference.twoSampleT(tsa, tsb)
+        r->expectFloat("2-sample t (identical): t=0", tr3.statistic, 0.0, 0.0000001)
+        r->expectFloat("2-sample t (identical): p=1", tr3.pvalue, 1.0, 0.0000001)
+        AdvancedMath::Vector tsc := CREATE(3)
+        tsc->set(0, 4.0)
+        tsc->set(1, 5.0)
+        tsc->set(2, 6.0)
+        stats::TestResult tr4 = stats::Inference.twoSampleT(tsa, tsc)
+        r->expectBool("2-sample t (shifted): t<-3", tr4.statistic < (0.0 - 3.0), TRUE)
+        r->expectBool("2-sample t (shifted): p<0.05", tr4.pvalue < 0.05, TRUE)
+        stats::TestResult ftr = stats::Inference.fTest(100.0, 40.0, 1, 3, 20)
+        r->expectFloat("F-test statistic=12.75", ftr.statistic, 12.75, 0.0000001)
+        r->expectBool("F-test p<0.01", ftr.pvalue < 0.01, TRUE)
+        // Taxi problem: prior 0.15 Blue, witness 80% accurate -> posterior ~0.41.
+        r->expectFloat("taxi Bayes posterior ~0.41", stats::Inference.bayesPosterior(0.15, 0.8, 0.2), 0.41379310344827586, 0.0000001)
+
+        r->beginSection("Special distributions (StudentT / ChiSquared / F)")
+        stats::ChiSquared chi2 := CREATE(2.0)
+        r->expectFloat("Chi2(2).cdf(2)=1-e^-1", chi2->cdf(2.0), 0.6321205588285577, 0.0000001)
+        stats::ChiSquared chi4 := CREATE(4.0)
+        r->expectFloat("Chi2(4).mean=4", chi4->mean(), 4.0, 0.0)
+        r->expectFloat("Chi2(4).variance=8", chi4->variance(), 8.0, 0.0)
+        stats::ChiSquared chi1 := CREATE(1.0)
+        r->expectFloat("Chi2(1).quantile(0.95)=3.8415", chi1->quantile(0.95), 3.841458820694124, 0.000001)
+
+        stats::StudentT t1 := CREATE(1.0)
+        r->expectFloat("t(1).cdf(0)=0.5", t1->cdf(0.0), 0.5, 0.0000001)
+        r->expectFloat("t(1).cdf(1)=0.75 (Cauchy)", t1->cdf(1.0), 0.75, 0.0000001)
+        stats::StudentT t3 := CREATE(3.0)
+        r->expectFloat("t(3).mean=0", t3->mean(), 0.0, 0.0)
+        r->expectFloat("t(3).variance=3", t3->variance(), 3.0, 0.0000001)
+        stats::StudentT t10 := CREATE(10.0)
+        r->expectFloat("t(10).quantile(0.975)=2.2281", t10->quantile(0.975), 2.2281388519649385, 0.000001)
+
+        stats::F f11 := CREATE(1.0, 1.0)
+        r->expectFloat("F(1,1).cdf(1)=0.5", f11->cdf(1.0), 0.5, 0.0000001)
+        stats::F f310 := CREATE(3.0, 10.0)
+        r->expectFloat("F(3,10).mean=1.25", f310->mean(), 1.25, 0.0000001)
+        stats::F f510 := CREATE(5.0, 10.0)
+        r->expectFloat("F(5,10).quantile(0.95)=3.3258", f510->quantile(0.95), 3.325834521357333, 0.00001)
+
+        r->beginSection("Distribution interface — sample() advances the Rng")
+        AdvancedMath::Rng rng := CREATE(2024)
+        AdvancedMath::Vector draws := nd->sample(rng, 5000)
+        r->expectInt("sample length", draws->length(), 5000)
+        // sample mean of N(0,1) draws ~ 0 (loose: 5000 draws, sd ~0.014)
+        r->expectFloat("sample mean ~ 0", stats::Descriptive.sampleMean(draws), 0.0, 0.1)
+
+        r->beginSection("Distribution NaN/Inf rule + boundaries (defect fixes #1-#3, #6, #9)")
+        float64 posInf = positiveInfinity()
+        float64 negInf = 0.0 - posInf
+        float64 notANumber = notANumberValue()
+        stats::Bernoulli brn := CREATE(0.3)
+        r->expectFloat("Bern(0.3).cdf(-0.5)=0", brn->cdf(0.0 - 0.5), 0.0, 0.0)
+        r->expectFloat("Bern(0.3).pmf(0.5)=0", brn->pdfOrPmf(0.5), 0.0, 0.0)
+        r->expectFloat("Bern(0.3).pmf(1)=0.3", brn->pdfOrPmf(1.0), 0.3, 0.0000001)
+        r->expectFloat("Bern(0.3).cdf(+Inf)=1", brn->cdf(posInf), 1.0, 0.0)
+        r->expectFloat("Bern(0.3).cdf(-Inf)=0", brn->cdf(negInf), 0.0, 0.0)
+        r->expectFloat("Bern(0.3).pmf(+Inf)=0", brn->pdfOrPmf(posInf), 0.0, 0.0)
+        r->expectFloat("Bern(0.3).cdf(1e12)=1", brn->cdf(1e12), 1.0, 0.0)
+        r->expectBool("Bern(0.3).cdf(NaN) is NaN", Math.isNaN(brn->cdf(notANumber)), TRUE)
+        r->expectBool("Bern(0.3).pmf(NaN) is NaN", Math.isNaN(brn->pdfOrPmf(notANumber)), TRUE)
+
+        stats::Geometric geo := CREATE(0.5)
+        r->expectFloat("Geom(0.5).pmf(1.5)=0", geo->pdfOrPmf(1.5), 0.0, 0.0)
+        r->expectFloat("Geom(0.5).cdf(1.5)=0.5", geo->cdf(1.5), 0.5, 0.0000001)
+        r->expectFloat("Geom(0.5).cdf(3e9)=1", geo->cdf(3e9), 1.0, 0.0)
+        stats::Geometric geoOne := CREATE(1.0)
+        r->expectFloat("Geom(1).pmf(1)=1", geoOne->pdfOrPmf(1.0), 1.0, 0.0)
+        r->expectFloat("Geom(1).pmf(2)=0", geoOne->pdfOrPmf(2.0), 0.0, 0.0)
+
+        stats::Poisson poi := CREATE(2.0)
+        r->expectFloat("Pois(2).pmf(2.5)=0", poi->pdfOrPmf(2.5), 0.0, 0.0)
+        r->expectFloat("Pois(2).cdf(-0.5)=0", poi->cdf(0.0 - 0.5), 0.0, 0.0)
+        r->expectFloat("Pois(2).cdf(+Inf)=1", poi->cdf(posInf), 1.0, 0.0)
+
+        stats::Binomial binZero := CREATE(10, 0.0)
+        r->expectFloat("Binom(10,0).pmf(0)=1", binZero->pdfOrPmf(0.0), 1.0, 0.0)
+        r->expectFloat("Binom(10,0).pmf(1)=0", binZero->pdfOrPmf(1.0), 0.0, 0.0)
+        stats::Binomial binOne := CREATE(10, 1.0)
+        r->expectFloat("Binom(10,1).pmf(10)=1", binOne->pdfOrPmf(10.0), 1.0, 0.0)
+        r->expectFloat("Binom(10,1).pmf(9)=0", binOne->pdfOrPmf(9.0), 0.0, 0.0)
+        stats::Binomial binHalf := CREATE(10, 0.5)
+        r->expectFloat("Binom(10,.5).cdf(-0.5)=0", binHalf->cdf(0.0 - 0.5), 0.0, 0.0)
+
+        stats::Normal stdNormal := CREATE(0.0, 1.0)
+        r->expectFloat("N(0,1).cdf(+Inf)=1", stdNormal->cdf(posInf), 1.0, 0.0)
+        r->expectFloat("N(0,1).cdf(-Inf)=0", stdNormal->cdf(negInf), 0.0, 0.0)
+        r->expectBool("N(0,1).cdf(NaN) is NaN", Math.isNaN(stdNormal->cdf(notANumber)), TRUE)
+        r->expectFloat("N(0,1).pdf(+Inf)=0", stdNormal->pdfOrPmf(posInf), 0.0, 0.0)
+        stats::Uniform uni := CREATE(0.0, 1.0)
+        r->expectFloat("U(0,1).cdf(+Inf)=1", uni->cdf(posInf), 1.0, 0.0)
+        r->expectFloat("U(0,1).cdf(-Inf)=0", uni->cdf(negInf), 0.0, 0.0)
+        r->expectBool("U(0,1).cdf(NaN) is NaN", Math.isNaN(uni->cdf(notANumber)), TRUE)
+        r->expectFloat("U(0,1).pdf(+Inf)=0", uni->pdfOrPmf(posInf), 0.0, 0.0)
+        stats::Exponential expOne := CREATE(1.0)
+        r->expectFloat("Exp(1).cdf(+Inf)=1", expOne->cdf(posInf), 1.0, 0.0)
+        r->expectFloat("Exp(1).cdf(-Inf)=0", expOne->cdf(negInf), 0.0, 0.0)
+        r->expectBool("Exp(1).cdf(NaN) is NaN", Math.isNaN(expOne->cdf(notANumber)), TRUE)
+        r->expectFloat("Exp(1).pdf(+Inf)=0", expOne->pdfOrPmf(posInf), 0.0, 0.0)
+        stats::StudentT stu := CREATE(3.0)
+        r->expectFloat("t(3).cdf(+Inf)=1", stu->cdf(posInf), 1.0, 0.0)
+        r->expectFloat("t(3).cdf(-Inf)=0", stu->cdf(negInf), 0.0, 0.0)
+        r->expectBool("t(3).cdf(NaN) is NaN", Math.isNaN(stu->cdf(notANumber)), TRUE)
+        r->expectFloat("t(3).pdf(+Inf)=0", stu->pdfOrPmf(posInf), 0.0, 0.0)
+        stats::ChiSquared chiThree := CREATE(3.0)
+        r->expectFloat("Chi2(3).cdf(+Inf)=1", chiThree->cdf(posInf), 1.0, 0.0)
+        r->expectFloat("Chi2(3).cdf(-Inf)=0", chiThree->cdf(negInf), 0.0, 0.0)
+        r->expectBool("Chi2(3).cdf(NaN) is NaN", Math.isNaN(chiThree->cdf(notANumber)), TRUE)
+        r->expectFloat("Chi2(3).pdf(+Inf)=0", chiThree->pdfOrPmf(posInf), 0.0, 0.0)
+        stats::F fDist := CREATE(3.0, 10.0)
+        r->expectFloat("F(3,10).cdf(+Inf)=1", fDist->cdf(posInf), 1.0, 0.0)
+        r->expectFloat("F(3,10).cdf(-Inf)=0", fDist->cdf(negInf), 0.0, 0.0)
+        r->expectBool("F(3,10).cdf(NaN) is NaN", Math.isNaN(fDist->cdf(notANumber)), TRUE)
+        r->expectFloat("F(3,10).pdf(+Inf)=0", fDist->pdfOrPmf(posInf), 0.0, 0.0)
+
+        r->beginSection("Samplers — fractional dof, large rate, tiny p (defect fixes #4, #7)")
+        AdvancedMath::Rng rngChiA := CREATE(7)
+        stats::ChiSquared chiFrac := CREATE(2.5)
+        AdvancedMath::Vector chiDrawsA := chiFrac->sample(rngChiA, 20000)
+        r->expectFloat("Chi2(2.5) sample mean ~2.5", stats::Descriptive.sampleMean(chiDrawsA), 2.5, 0.1)
+        AdvancedMath::Rng rngChiB := CREATE(7)
+        stats::ChiSquared chiFour := CREATE(4.0)
+        AdvancedMath::Vector chiDrawsB := chiFour->sample(rngChiB, 20000)
+        r->expectFloat("Chi2(4) sample mean ~4", stats::Descriptive.sampleMean(chiDrawsB), 4.0, 0.15)
+        AdvancedMath::Rng rngT := CREATE(7)
+        stats::StudentT stuFrac := CREATE(2.5)
+        AdvancedMath::Vector tDraws := stuFrac->sample(rngT, 20000)
+        r->expectFloat("t(2.5) sample mean ~0", stats::Descriptive.sampleMean(tDraws), 0.0, 0.1)
+        AdvancedMath::Rng rngF := CREATE(7)
+        stats::F fFrac := CREATE(3.5, 10.5)
+        AdvancedMath::Vector fDraws := fFrac->sample(rngF, 20000)
+        r->expectFloat("F(3.5,10.5) sample mean ~1.2353", stats::Descriptive.sampleMean(fDraws), 1.2353, 0.05)
+        AdvancedMath::Rng rngPoisBig := CREATE(7)
+        stats::Poisson poisBig := CREATE(1000.0)
+        AdvancedMath::Vector poisBigDraws := poisBig->sample(rngPoisBig, 2000)
+        r->expectFloat("Pois(1000) sample mean ~1000", stats::Descriptive.sampleMean(poisBigDraws), 1000.0, 5.0)
+        AdvancedMath::Rng rngPoisSmall := CREATE(7)
+        stats::Poisson poisSmall := CREATE(3.0)
+        AdvancedMath::Vector poisSmallDraws := poisSmall->sample(rngPoisSmall, 20000)
+        r->expectFloat("Pois(3) sample mean ~3", stats::Descriptive.sampleMean(poisSmallDraws), 3.0, 0.1)
+        AdvancedMath::Rng rngGeoTiny := CREATE(7)
+        stats::Geometric geoTiny := CREATE(1e-10)
+        AdvancedMath::Vector geoTinyDraws := geoTiny->sample(rngGeoTiny, 1000)
+        r->expectBool("Geom(1e-10) every draw >= 1", minimumOf(geoTinyDraws) >= 1.0, TRUE)
+        r->expectFloat("Geom(1e-10) sample mean ~1e10", stats::Descriptive.sampleMean(geoTinyDraws), 1e10, 1e9)
+        AdvancedMath::Rng rngGeoQuarter := CREATE(7)
+        stats::Geometric geoQuarter := CREATE(0.25)
+        AdvancedMath::Vector geoQuarterDraws := geoQuarter->sample(rngGeoQuarter, 20000)
+        r->expectFloat("Geom(0.25) sample mean ~4", stats::Descriptive.sampleMean(geoQuarterDraws), 4.0, 0.15)
+
+        r->beginSection("fTest — equal nested models (defect fix #5)")
+        stats::TestResult ftEqual = stats::Inference.fTest(10.0, 10.0000001, 1, 2, 20)
+        r->expectFloat("fTest rss1 > rss0 by rounding: p = 1", ftEqual.pvalue, 1.0, 0.0)
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("statstest had failures"))
+        }
+        printline("statstest ok")
+        RETURN (SUCCESS)
+    }
+
+    /// +Inf, made at run time (a literal 1.0 / 0.0 is refused, E1027).
+    METHOD positiveInfinity() RETURNS float64 {
+        float64 zero = 0.0
+        RETURN (1.0 / zero)
+    }
+
+    /// A quiet NaN, made at run time.
+    METHOD notANumberValue() RETURNS float64 {
+        float64 zero = 0.0
+        RETURN (zero / zero)
+    }
+
+    /// The smallest element of a non-empty vector.
+    METHOD minimumOf(REFERENCE AdvancedMath::Vector v) RETURNS float64 {
+        float64 least = v->get(0)
+        FOR i = 1 UNTIL v->length() {
+            IF v->get(i) < least THEN {
+                least = v->get(i)
+            }
+        }
+        RETURN (least)
+    }
+}

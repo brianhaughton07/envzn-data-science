@@ -1,0 +1,137 @@
+// F.ev — the Fisher–Snedecor F(d1, d2) distribution: the ratio of two scaled
+// chi-squares. cdf via the regularized incomplete beta. Drives the nested-model
+// group F-test.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS F IMPLEMENTS Distribution {
+    // The numerator degrees of freedom d1, > 0.
+    PRIVATE float64 d1
+    // The denominator degrees of freedom d2, > 0.
+    PRIVATE float64 d2
+
+    /// Creates F(df1, df2).
+    ///
+    /// Fails:   PANIC MathError when df1 or df2 is NaN, infinite, or <= 0.
+    INIT(float64 df1, float64 df2) {
+        IF (NOT Math.isFinite(df1)) OR (NOT Math.isFinite(df2)) OR (df1 <= 0.0) OR (df2 <= 0.0) THEN {
+            PANIC MathError("F: degrees of freedom must be finite and positive")
+        }
+        .d1 = df1
+        .d2 = df2
+    }
+
+    /// The F density, in log space via logBeta; 0 for x <= 0.
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        IF x <= 0.0 THEN {
+            RETURN (0.0)
+        }
+        float64 a = .d1 / 2.0
+        float64 b = .d2 / 2.0
+        float64 logp = (a * AdvancedMath::SpecialFunctions.naturalLog(.d1 / .d2)) + ((a - 1.0) * AdvancedMath::SpecialFunctions.naturalLog(x)) - ((a + b) * AdvancedMath::SpecialFunctions.naturalLog(1.0 + ((.d1 * x) / .d2))) - AdvancedMath::SpecialFunctions.logBeta(a, b)
+        RETURN (AdvancedMath::SpecialFunctions.exponential(logp))
+    }
+    /// The F CDF via the regularized incomplete beta, I_{d1·x/(d1·x+d2)}(d1/2, d2/2);
+    /// 0 for x <= 0.
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf
+    ///          rule); the 300-iteration estimate if the continued fraction has not
+    ///          converged.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        IF x <= 0.0 THEN {
+            RETURN (0.0)
+        }
+        float64 xt = (.d1 * x) / ((.d1 * x) + .d2)
+        RETURN (AdvancedMath::SpecialFunctions.regularizedBetaI(xt, .d1 / 2.0, .d2 / 2.0))
+    }
+    /// The F quantile, by bisection on the monotone CDF.
+    ///
+    /// Brackets [0, 2], doubling the upper end until the CDF reaches p, then halves the
+    /// bracket 100 times — far below float64 resolution.
+    ///
+    /// Cost:    O(log q) + 100 CDF evaluations (q the answer), each up to 300 iterations.
+    /// Fails:   PANIC MathError when p is NaN or outside the open interval (0, 1).
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p <= 0.0) OR (p >= 1.0) THEN {
+            PANIC MathError("F.quantile: p must be in (0, 1)")
+        }
+        float64 lo = 0.0
+        float64 hi = 2.0
+        WHILE cdf(hi) < p DO {
+            hi = hi * 2.0
+        }
+        int32 iter = 0
+        WHILE iter < 100 DO {
+            float64 mid = (lo + hi) / 2.0
+            IF cdf(mid) < p THEN {
+                lo = mid
+            }
+            ELSE {
+                hi = mid
+            }
+            iter = iter + 1
+        }
+        RETURN ((lo + hi) / 2.0)
+    }
+    /// The mean d2/(d2−2).
+    ///
+    /// Fails:   PANIC MathError when d2 <= 2, where the mean is undefined.
+    METHOD mean() RETURNS float64 {
+        IF .d2 <= 2.0 THEN {
+            PANIC MathError("F.mean: undefined for d2 <= 2")
+        }
+        RETURN (.d2 / (.d2 - 2.0))
+    }
+    /// The variance 2·d2²·(d1+d2−2) / (d1·(d2−2)²·(d2−4)).
+    ///
+    /// Fails:   PANIC MathError when d2 <= 4, where the variance is undefined.
+    METHOD variance() RETURNS float64 {
+        IF .d2 <= 4.0 THEN {
+            PANIC MathError("F.variance: undefined for d2 <= 4")
+        }
+        float64 num = 2.0 * .d2 * .d2 * ((.d1 + .d2) - 2.0)
+        float64 den = .d1 * (.d2 - 2.0) * (.d2 - 2.0) * (.d2 - 4.0)
+        RETURN (num / den)
+    }
+    /// Draws n variates as (χ²₁/d1) / (χ²₂/d2), each χ² = 2·G with G a Gamma(d/2)
+    /// draw from r (Marsaglia–Tsang), so any positive d1, d2 sample F(d1, d2) exactly.
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n); about two normals and two uniforms per draw.
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        // F = (chi²_d1 / d1) / (chi²_d2 / d2)
+        AdvancedMath::Vector out := CREATE(n)
+        int32 i = 0
+        WHILE i < n DO {
+            float64 c1 = 2.0 * r->gamma(.d1 / 2.0)
+            float64 c2 = 2.0 * r->gamma(.d2 / 2.0)
+            out->set(i, (c1 / .d1) / (c2 / .d2))
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

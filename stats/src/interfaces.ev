@@ -1,0 +1,53 @@
+// interfaces.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// interfaces.ev — the stats module's reserved INTERFACE declarations.
+MODULE stats
+
+/// Distribution — the probability-distribution contract (the scipy.stats /
+/// R-`stats` analog). A continuous distribution reads `pdfOrPmf` as a density,
+/// a discrete one as a probability mass. `sample` draws `n` variates from a
+/// supplied AdvancedMath.Rng (which it advances).
+///
+/// The NaN/Inf rule, shared by every implementation: the x argument of pdfOrPmf
+/// and cdf follows IEEE — a NaN x gives NaN, cdf(−Inf) = 0, cdf(+Inf) = 1, and
+/// pdfOrPmf(±Inf) = 0. A discrete distribution's mass is 0 at every non-integral x,
+/// and its cdf reads x as ⌊x⌋. Parameters (the INIT arguments) and quantile's p are
+/// validated instead: a NaN or infinite value is a caller defect and PANICs
+/// MathError, alongside each class's range checks.
+INTERFACE Distribution {
+    /// The density (continuous) or probability mass (discrete) at x.
+    ///
+    /// Returns: per the NaN/Inf rule above for a NaN or infinite x.
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64
+    /// The cumulative probability P(X ≤ x).
+    ///
+    /// Returns: per the NaN/Inf rule above for a NaN or infinite x.
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64
+    /// The inverse CDF: the x at which the CDF reaches p (the smallest such k for a
+    /// discrete distribution).
+    ///
+    /// Expects: p inside the range the distribution accepts — (0, 1) or [0, 1] per class.
+    /// Fails:   PANIC MathError when p is NaN or outside that range.
+    METHOD quantile(float64 p) RETURNS float64
+    /// The distribution's mean.
+    ///
+    /// Fails:   PANIC MathError where the mean is undefined (StudentT dof <= 1, F d2 <= 2);
+    ///          never otherwise.
+    METHOD mean() RETURNS float64
+    /// The distribution's variance.
+    ///
+    /// Fails:   PANIC MathError where the variance is undefined (StudentT dof <= 2,
+    ///          F d2 <= 4); never otherwise.
+    METHOD variance() RETURNS float64
+    /// Draws n variates from r, advancing it.
+    ///
+    /// Returns: a Vector of n draws; an empty one when n <= 0.
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector
+}

@@ -1,0 +1,173 @@
+// Inference.ev — confidence intervals and hypothesis tests. The Normal (z) CI is
+// the CLT form; small-sample t intervals are a follow-on. tTest uses the exact
+// Student-t two-sided p-value via the regularized incomplete beta (so it needs
+// no StudentT class).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+NAMESPACE Inference {
+    /// The two-sided level·100% confidence interval estimate ± z·se, z the Normal
+    /// critical value Φ⁻¹((1 + level)/2).
+    ///
+    /// Expects: se >= 0 (unchecked; a negative se swaps the bounds).
+    /// Returns: (lower, upper); both NaN when level is NaN (it passes the range check).
+    /// Fails:   PANIC MathError when level is outside the open interval (0, 1).
+    METHOD confidenceInterval(float64 estimate, float64 se, float64 level) RETURNS (float64 lower, float64 upper) {
+        IF (level <= 0.0) OR (level >= 1.0) THEN {
+            PANIC MathError("confidenceInterval: level must be in (0, 1)")
+        }
+        float64 z = AdvancedMath::SpecialFunctions.normalQuantile((1.0 + level) / 2.0)
+        lower = estimate - (z * se)
+        upper = estimate + (z * se)
+        RETURN (lower, upper)
+    }
+
+    /// The small-sample confidence interval estimate ± t·se, t the Student-t critical
+    /// value with dof degrees of freedom (the spec's `dist=t` path). For large dof this
+    /// converges to the Normal interval above.
+    ///
+    /// Expects: se >= 0 (unchecked; a negative se swaps the bounds).
+    /// Returns: (lower, upper).
+    /// Cost:    one bisection quantile — about 100 incomplete-beta evaluations.
+    /// Fails:   PANIC MathError when level is NaN or outside (0, 1), or dof < 1 (a NaN
+    ///          level is rejected by StudentT.quantile).
+    METHOD confidenceInterval(float64 estimate, float64 se, float64 level, int32 dof) RETURNS (float64 lower, float64 upper) {
+        IF (level <= 0.0) OR (level >= 1.0) THEN {
+            PANIC MathError("confidenceInterval: level must be in (0, 1)")
+        }
+        IF dof < 1 THEN {
+            PANIC MathError("confidenceInterval: dof must be >= 1")
+        }
+        StudentT td := CREATE(dof INTO float64)
+        float64 t = td->quantile((1.0 + level) / 2.0)
+        lower = estimate - (t * se)
+        upper = estimate + (t * se)
+        RETURN (lower, upper)
+    }
+
+    /// The one-sample t-test of H0: mean = mu0, t = (x̄ − mu0)/se.
+    ///
+    /// The two-sided p-value is I_{ν/(ν+t²)}(ν/2, ½), ν = n − 1.
+    ///
+    /// Returns: TestResult with the t statistic, its two-sided p-value and dof = n − 1.
+    ///          A zero-variance sample gives t = ±Inf and p = 0, or NaN for both when its
+    ///          mean equals mu0.
+    /// Cost:    O(n), plus one incomplete beta (at most 300 iterations).
+    /// Fails:   PANIC MathError when x has fewer than 2 elements.
+    METHOD tTest(REFERENCE AdvancedMath::Vector x, float64 mu0) RETURNS TestResult {
+        int64 nn = x->length()
+        IF nn < 2 THEN {
+            PANIC MathError("tTest: need at least 2 observations")
+        }
+        float64 m = Descriptive.sampleMean(x)
+        float64 se = Descriptive.stdError(x)
+        float64 t = (m - mu0) / se
+        float64 dof = (nn - 1) INTO float64
+        float64 xbeta = dof / (dof + (t * t))
+        float64 pvalue = AdvancedMath::SpecialFunctions.regularizedBetaI(xbeta, dof / 2.0, 0.5)
+        TestResult res
+        res.statistic = t
+        res.pvalue = pvalue
+        res.dof = dof
+        RETURN (res)
+    }
+
+    /// Welch's two-sample t-test of H0: mean(x) = mean(y), variances not assumed equal.
+    ///
+    /// dof by Welch–Satterthwaite (fractional); two-sided p via the Student-t incomplete
+    /// beta.
+    ///
+    /// Returns: TestResult with the t statistic, its two-sided p-value and the Welch dof.
+    ///          Two zero-variance samples give a NaN dof and p-value.
+    /// Cost:    O(nx + ny), plus one incomplete beta (at most 300 iterations).
+    /// Fails:   PANIC MathError when either sample has fewer than 2 elements.
+    METHOD twoSampleT(REFERENCE AdvancedMath::Vector x, REFERENCE AdvancedMath::Vector y) RETURNS TestResult {
+        int64 nx = x->length()
+        int64 ny = y->length()
+        IF (nx < 2) OR (ny < 2) THEN {
+            PANIC MathError("twoSampleT: each sample needs at least 2 observations")
+        }
+        float64 mx = Descriptive.sampleMean(x)
+        float64 my = Descriptive.sampleMean(y)
+        float64 nxf = nx INTO float64
+        float64 nyf = ny INTO float64
+        float64 sx = Descriptive.sampleVariance(x, 1) / nxf
+        float64 sy = Descriptive.sampleVariance(y, 1) / nyf
+        float64 se = AdvancedMath::LinearAlgebra.squareRoot(sx + sy)
+        float64 t = (mx - my) / se
+        float64 dof = ((sx + sy) * (sx + sy)) / (((sx * sx) / (nxf - 1.0)) + ((sy * sy) / (nyf - 1.0)))
+        float64 xbeta = dof / (dof + (t * t))
+        float64 pvalue = AdvancedMath::SpecialFunctions.regularizedBetaI(xbeta, dof / 2.0, 0.5)
+        TestResult res
+        res.statistic = t
+        res.pvalue = pvalue
+        res.dof = dof
+        RETURN (res)
+    }
+
+    /// The nested-model F-test: does the larger model (p1 params, RSS rss1) fit
+    /// significantly better than the nested one (p0 params, RSS rss0) on n points?
+    ///
+    /// F = ((rss0−rss1)/(p1−p0)) / (rss1/(n−p1)); the upper-tail p-value comes from the F
+    /// distribution's incomplete beta.
+    ///
+    /// Expects: rss0 >= rss1, as for least-squares fits of nested models.
+    /// Returns: TestResult with F, its upper-tail p-value, and dof = p1 − p0 (the
+    ///          numerator df only). When rss1 > rss0 — rounding makes it so for equal
+    ///          nested models — F < 0 and the p-value is 1. rss1 = 0 gives F = +Inf and
+    ///          p = 0 (NaN for both when rss0 is also 0).
+    /// Cost:    one incomplete beta (at most 300 iterations).
+    /// Fails:   PANIC MathError when rss0 or rss1 is NaN, infinite or negative, p0 < 0,
+    ///          p1 <= p0, or n <= p1.
+    METHOD fTest(float64 rss0, float64 rss1, int32 p0, int32 p1, int32 n) RETURNS TestResult {
+        IF (NOT Math.isFinite(rss0)) OR (NOT Math.isFinite(rss1)) OR (rss0 < 0.0) OR (rss1 < 0.0) THEN {
+            PANIC MathError("fTest: rss0 and rss1 must be finite and non-negative")
+        }
+        IF p0 < 0 THEN {
+            PANIC MathError("fTest: p0 must be >= 0")
+        }
+        IF p1 <= p0 THEN {
+            PANIC MathError("fTest: p1 must exceed p0")
+        }
+        IF n <= p1 THEN {
+            PANIC MathError("fTest: n must exceed p1")
+        }
+        float64 df1 = (p1 - p0) INTO float64
+        float64 df2 = (n - p1) INTO float64
+        float64 f = ((rss0 - rss1) / df1) / (rss1 / df2)
+        // An F below 0 lies under the whole F distribution: its upper tail is all of it.
+        float64 pvalue = 1.0
+        IF NOT (f < 0.0) THEN {
+            // upper tail: P(F > f) = I_{df2/(df2+df1 f)}(df2/2, df1/2)
+            float64 xbeta = df2 / (df2 + (df1 * f))
+            pvalue = AdvancedMath::SpecialFunctions.regularizedBetaI(xbeta, df2 / 2.0, df1 / 2.0)
+        }
+        TestResult res
+        res.statistic = f
+        res.pvalue = pvalue
+        res.dof = df1
+        RETURN (res)
+    }
+
+    /// The two-hypothesis Bayes update P(H|E) = P(E|H)·P(H) / P(E), from the prior P(H)
+    /// and the likelihoods P(E|H) and P(E|¬H). Beyond the build-spec §4 list; the home
+    /// for the taxi-cab golden fixture and general Bayesian updating.
+    ///
+    /// Expects: likelihoods in [0, 1] (unchecked).
+    /// Returns: NaN when priorH is NaN (it passes the range check).
+    /// Fails:   PANIC MathError when priorH is outside [0, 1] or P(E) is 0.
+    METHOD bayesPosterior(float64 priorH, float64 likeGivenH, float64 likeGivenNotH) RETURNS float64 {
+        IF (priorH < 0.0) OR (priorH > 1.0) THEN {
+            PANIC MathError("bayesPosterior: prior must be in [0, 1]")
+        }
+        float64 joint = priorH * likeGivenH
+        float64 marginal = joint + ((1.0 - priorH) * likeGivenNotH)
+        IF marginal == 0.0 THEN {
+            PANIC MathError("bayesPosterior: zero marginal likelihood")
+        }
+        RETURN (joint / marginal)
+    }
+}

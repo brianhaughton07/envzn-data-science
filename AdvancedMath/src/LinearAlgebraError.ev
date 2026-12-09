@@ -1,0 +1,17 @@
+// LinearAlgebraError.ev — AdvancedMath domain error, raised via PANIC (never
+// returned). Used for precondition/contract violations (e.g. non-conforming
+// matrix shapes) — the NumPy-ValueError analog, catchable with RECOVER.
+// Recoverable numerical failures (e.g. a singular system in solve) use
+// STATUS/FAILURE instead.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE AdvancedMath
+
+CLASS LinearAlgebraError EXTENDS Error {
+    /// Creates the error with message as its description.
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

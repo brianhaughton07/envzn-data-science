@@ -1,0 +1,124 @@
+// ChiSquared.ev — the χ²(ν) distribution. cdf via the regularized lower
+// incomplete gamma, F(x) = P(ν/2, x/2). Required by the σ̂² sampling distribution
+// and PSD/variance diagnostics even though the Bible omits it.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS ChiSquared IMPLEMENTS Distribution {
+    // The degrees of freedom ν, > 0.
+    PRIVATE float64 dof
+
+    /// Creates χ²(df).
+    ///
+    /// Fails:   PANIC MathError when df is NaN, infinite, or <= 0.
+    INIT(float64 df) {
+        IF (NOT Math.isFinite(df)) OR (df <= 0.0) THEN {
+            PANIC MathError("ChiSquared: dof must be finite and positive")
+        }
+        .dof = df
+    }
+
+    /// The χ² density x^(k−1)·e^(−x/2) / (2^k·Γ(k)), k = ν/2, in log space; 0 for
+    /// x <= 0.
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        IF x <= 0.0 THEN {
+            RETURN (0.0)
+        }
+        float64 k = .dof / 2.0
+        float64 logp = ((k - 1.0) * AdvancedMath::SpecialFunctions.naturalLog(x)) - (x / 2.0) - (k * AdvancedMath::SpecialFunctions.naturalLog(2.0)) - AdvancedMath::SpecialFunctions.logGamma(k)
+        RETURN (AdvancedMath::SpecialFunctions.exponential(logp))
+    }
+    /// The χ² CDF via the regularized lower incomplete gamma, F(x) = P(ν/2, x/2); 0 for
+    /// x <= 0.
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf
+    ///          rule); the 300-iteration estimate if the series or fraction has not
+    ///          converged.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        IF x <= 0.0 THEN {
+            RETURN (0.0)
+        }
+        RETURN (AdvancedMath::SpecialFunctions.regularizedGammaP(.dof / 2.0, x / 2.0))
+    }
+    /// The χ² quantile, by bisection on the monotone CDF.
+    ///
+    /// Brackets [0, ν + 10], doubling the upper end until the CDF reaches p, then halves
+    /// the bracket 100 times — far below float64 resolution, so the answer is as exact as
+    /// the CDF allows.
+    ///
+    /// Cost:    O(log q) + 100 CDF evaluations (q the answer), each up to 300 iterations.
+    /// Fails:   PANIC MathError when p is NaN or outside the open interval (0, 1).
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p <= 0.0) OR (p >= 1.0) THEN {
+            PANIC MathError("ChiSquared.quantile: p must be in (0, 1)")
+        }
+        float64 lo = 0.0
+        float64 hi = .dof + 10.0
+        WHILE cdf(hi) < p DO {
+            hi = hi * 2.0
+        }
+        int32 iter = 0
+        WHILE iter < 100 DO {
+            float64 mid = (lo + hi) / 2.0
+            IF cdf(mid) < p THEN {
+                lo = mid
+            }
+            ELSE {
+                hi = mid
+            }
+            iter = iter + 1
+        }
+        RETURN ((lo + hi) / 2.0)
+    }
+    /// The mean ν.
+    ///
+    /// Fails:   never.
+    METHOD mean() RETURNS float64 {
+        RETURN (.dof)
+    }
+    /// The variance 2ν.
+    ///
+    /// Fails:   never.
+    METHOD variance() RETURNS float64 {
+        RETURN (2.0 * .dof)
+    }
+    /// Draws n variates, each 2·G with G a Gamma(ν/2) draw from r (Marsaglia–Tsang),
+    /// so any positive ν, integral or not, samples χ²(ν) exactly.
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n); about one normal and one uniform per draw, two of each when
+    ///          ν < 2.
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector out := CREATE(n)
+        int32 i = 0
+        WHILE i < n DO {
+            out->set(i, 2.0 * r->gamma(.dof / 2.0))
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

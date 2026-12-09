@@ -1,0 +1,148 @@
+// Rng.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// Rng.ev — AdvancedMath's reproducible, splittable random generator, the
+// sampling source for the data-science stack (stats/mlearn). It composes the
+// kernel's `SeededRandom` (xoshiro256** + splitmix64 seeding — a fixed,
+// documented algorithm, so the sequence is reproducible across runs and
+// platforms) and adds the numeric-module surface on top: uniform draws,
+// standard-normal draws (Box–Muller), Gamma draws (Marsaglia–Tsang), and
+// independent substreams via split().
+//
+// No global state: every Rng owns its engine, and a child from split() is
+// seeded from a fresh draw of the parent — so reproducible parallel sampling
+// needs no shared mutable generator. (Phase-2 decision: substreams are
+// SEED-split off the shared kernel engine, not PCG increment-streams; the tiny
+// child-collision risk is accepted, mitigated by folding a full 128-bit draw
+// down to the 64-bit child seed.)
+//
+// The Box–Muller radius takes a real sqrt through LinearAlgebra.squareRoot (the
+// module's contained real-sqrt over libm), not the kernel's complex-returning
+// Math.squareRoot.
+MODULE AdvancedMath
+
+CLASS Rng {
+    // The kernel generator every draw comes from; owned, never shared.
+    PRIVATE SeededRandom engine
+
+    /// Creates a deterministic generator: the same seed yields the same draw
+    /// sequence across runs and platforms.
+    INIT(int64 seed) {
+        .engine := CREATE SeededRandom(seed)
+    }
+
+    /// Returns a uniform float64 in [0, 1), advancing the generator.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD uniform() RETURNS float64 {
+        RETURN (.engine->nextFloat())
+    }
+
+    /// Returns a uniform float64 in [low, high), advancing the generator.
+    ///
+    /// A `high <= low` range is the caller's choice (degenerate or mirrored) —
+    /// no guard, no defect.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD uniform(float64 low, float64 high) RETURNS float64 {
+        float64 u = .engine->nextFloat()
+        RETURN (low + ((high - low) * u))
+    }
+
+    /// Returns one draw from the standard normal N(0, 1), via Box–Muller.
+    ///
+    /// Consumes two uniforms; the second Box–Muller variate is discarded
+    /// (readability over the marginal saving of caching it).
+    ///
+    /// Fails:   never.
+    MODIFY METHOD standardNormal() RETURNS float64 {
+        // Box–Muller needs the first uniform in (0, 1] so loge is defined;
+        // nextFloat() is [0, 1), so reflect it off zero.
+        float64 u1 = 1.0 - .engine->nextFloat()
+        float64 u2 = .engine->nextFloat()
+
+        float64 lnu = 0.0
+        IF Math.loge(u1) THEN {
+            lnu = $=
+        }
+        ELSE {
+            UNREACHABLE! => "loge of a value in (0,1] is total"
+        }
+
+        float64 radius = LinearAlgebra.squareRoot(0.0 - (2.0 * lnu))
+        float64 angle = Math.TAU * u2
+        RETURN (radius * Math.cos(angle))
+    }
+
+    /// Returns one draw from N(mean, stddev^2), consuming two uniforms.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD standardNormal(float64 mean, float64 stddev) RETURNS float64 {
+        RETURN (mean + (stddev * standardNormal()))
+    }
+
+    /// Returns one draw from Gamma(shape, 1), by Marsaglia–Tsang rejection.
+    ///
+    /// For shape >= 1, d = shape − 1/3 and c = 1/√(9d): draw a standard normal z,
+    /// form v = (1 + c·z)³, and accept d·v when a uniform's log falls under
+    /// ½z² + d − d·v + d·ln v. A shape below 1 draws Gamma(shape + 1) and scales it
+    /// by U^(1/shape) — the standard boost.
+    ///
+    /// Returns: a draw > 0, with mean and variance both shape.
+    /// Cost:    about one normal and one uniform per draw for shape >= 1 (the
+    ///          acceptance rate is above 95%); one more uniform below 1.
+    /// Fails:   PANIC MathError when shape is NaN, infinite, or <= 0.
+    MODIFY METHOD gamma(float64 shape) RETURNS float64 {
+        IF (NOT Math.isFinite(shape)) OR (shape <= 0.0) THEN {
+            PANIC MathError("Rng.gamma: shape must be finite and positive")
+        }
+        IF shape < 1.0 THEN {
+            float64 boosted = gamma(shape + 1.0)
+            // U in (0, 1], so its log is finite.
+            float64 uBoost = 1.0 - .engine->nextFloat()
+            RETURN (boosted * SpecialFunctions.exponential(SpecialFunctions.naturalLog(uBoost) / shape))
+        }
+        float64 d = shape - (1.0 / 3.0)
+        float64 c = 1.0 / LinearAlgebra.squareRoot(9.0 * d)
+        float64 draw = 0.0
+        boolean accepted = FALSE
+        WHILE NOT accepted DO {
+            float64 z = standardNormal()
+            float64 v = 1.0 + (c * z)
+            // v <= 0 lies outside the transform's range: reject and redraw.
+            IF v > 0.0 THEN {
+                v = v * v * v
+                float64 uAccept = 1.0 - .engine->nextFloat()
+                float64 bound = (0.5 * z * z) + d - (d * v) + (d * SpecialFunctions.naturalLog(v))
+                IF SpecialFunctions.naturalLog(uAccept) < bound THEN {
+                    draw = d * v
+                    accepted = TRUE
+                }
+            }
+        }
+        RETURN (draw)
+    }
+
+    /// Returns a new, independent generator seeded from a fresh draw of this one.
+    ///
+    /// The parent advances, so repeated splits yield distinct children, and the
+    /// child's stream is independent of the parent's continued draws. The child
+    /// seed folds a full 128-bit engine draw down to 64 bits (all drawn entropy
+    /// used) to keep sibling streams apart.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD split() RETURNS Rng {
+        uint128 draw = .engine->nextUInt128()
+        uint64 lo = NumericUtilities.truncateToUint64(draw)
+        uint64 hi = NumericUtilities.truncateToUint64(draw RSHIFT 64)
+        // A seed is a bit pattern, not a magnitude: fold the full 128-bit draw to
+        // 64 bits and REINTERPRET, rather than range-check a value that has no
+        // meaningful sign. (toInt64 is the floor-bound replacement for TRUNCATE.)
+        int64 childSeed = NumericUtilities.toInt64(hi BXOR lo)
+        Rng child := CREATE(childSeed)
+        RETURN (child)
+    }
+}

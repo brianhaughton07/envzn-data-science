@@ -1,0 +1,171 @@
+// Vector.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// Vector.ev — dense 1-D vector of float64 over a `float64[]` value-array (the
+// contiguous, FFI-ready backing; ND arrays are rank ≥ 2, so a vector is a plain
+// value-array, not a `float64[,]`). Phase 1 surface: construction, element
+// access, shape, operator `+`/`-`, `dot`, `scale`, `sum`, `norm`, `equals`. The
+// L2 `norm` takes its real sqrt through `LinearAlgebra.squareRoot` (the module's
+// libm-backed real-sqrt), sidestepping the kernel's complex-returning
+// Math.squareRoot.
+//
+// Same error model as Matrix: a length-mismatched `+`/`-`/`dot` is a caller
+// defect → PANIC LinearAlgebraError (never STATUS).
+MODULE AdvancedMath
+
+CLASS Vector {
+    // The elements, contiguous, so the buffer crosses FFI as-is.
+    PRIVATE float64[] data
+
+    /// Creates a vector of size zeros; a size of zero or less gives an empty vector.
+    INIT(int64 size) {
+        int64 i = 0
+        WHILE i < size DO {
+            .data[i] = 0.0
+            i = i + 1
+        }
+    }
+
+    /// The number of elements.
+    ///
+    /// Fails:   never.
+    METHOD length() RETURNS int64 {
+        RETURN (.data.length)
+    }
+    /// The element at index i.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< length().
+    METHOD get(int64 i) RETURNS float64 {
+        RETURN (.data[i])
+    }
+    /// Replaces the element at index i with v; an i at or past length() grows
+    /// the vector to i + 1, the gap reading as zero (the high-water write).
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is negative.
+    MODIFY METHOD set(int64 i, float64 v) {
+        .data[i] = v
+    }
+
+    /// Panics with LinearAlgebraError unless other has the same length.
+    PRIVATE METHOD requireSameLength(REFERENCE Vector other) {
+        IF .data.length != other.data.length THEN {
+            PANIC LinearAlgebraError("Vector length mismatch")
+        }
+    }
+
+    /// Returns the element-wise sum, `a + b`, as a fresh vector.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC LinearAlgebraError when the lengths differ.
+    OPERATOR +(REFERENCE Vector other) RETURNS Vector {
+        requireSameLength(other)
+        int64 n = .data.length
+        Vector out := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            out->set(i, .data[i] + other.data[i])
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// Returns the element-wise difference, `a - b`, as a fresh vector.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC LinearAlgebraError when the lengths differ.
+    OPERATOR -(REFERENCE Vector other) RETURNS Vector {
+        requireSameLength(other)
+        int64 n = .data.length
+        Vector out := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            out->set(i, .data[i] - other.data[i])
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// The dot (inner) product, Σ selfᵢ·otherᵢ.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC LinearAlgebraError when the lengths differ.
+    METHOD dot(REFERENCE Vector other) RETURNS float64 {
+        requireSameLength(other)
+        float64 acc = 0.0
+        int64 n = .data.length
+        int64 i = 0
+        WHILE i < n DO {
+            acc = acc + (.data[i] * other.data[i])
+            i = i + 1
+        }
+        RETURN (acc)
+    }
+
+    /// Returns a fresh vector with every element multiplied by k.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD scale(float64 k) RETURNS Vector {
+        int64 n = .data.length
+        Vector out := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            out->set(i, .data[i] * k)
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// The Euclidean (L2) norm, sqrt(Σ selfᵢ²).
+    ///
+    /// Routes the real sqrt through LinearAlgebra.squareRoot; Σ of squares is
+    /// ≥ 0, so it never PANICs.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD norm() RETURNS float64 {
+        float64 acc = 0.0
+        int64 n = .data.length
+        int64 i = 0
+        WHILE i < n DO {
+            acc = acc + (.data[i] * .data[i])
+            i = i + 1
+        }
+        RETURN (LinearAlgebra.squareRoot(acc))
+    }
+
+    /// The sum of every element; 0.0 for an empty vector.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD sum() RETURNS float64 {
+        float64 total = 0.0
+        int64 n = .data.length
+        int64 i = 0
+        WHILE i < n DO {
+            total = total + .data[i]
+            i = i + 1
+        }
+        RETURN (total)
+    }
+
+    /// Whether other has the same length and every element is exactly equal.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD equals(REFERENCE Vector other) RETURNS boolean {
+        IF .data.length != other.data.length THEN {
+            RETURN (FALSE)
+        }
+        int64 n = .data.length
+        int64 i = 0
+        WHILE i < n DO {
+            IF .data[i] != other.data[i] THEN { RETURN (FALSE) }
+            i = i + 1
+        }
+        RETURN (TRUE)
+    }
+}

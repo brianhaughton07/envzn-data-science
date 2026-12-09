@@ -1,0 +1,138 @@
+// Geometric.ev — the number of Bernoulli(p) trials up to and including the first
+// success (support k = 1, 2, 3, …; the scipy.stats.geom convention).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS Geometric IMPLEMENTS Distribution {
+    // The per-trial success probability p, in (0, 1].
+    PRIVATE float64 prob
+
+    /// Creates Geometric(p).
+    ///
+    /// Fails:   PANIC MathError when p is NaN or outside (0, 1].
+    INIT(float64 p) {
+        IF Math.isNaN(p) OR (p <= 0.0) OR (p > 1.0) THEN {
+            PANIC MathError("Geometric: p must be in (0, 1]")
+        }
+        .prob = p
+    }
+
+    /// The Geometric mass (1−p)^(k−1)·p at an integral x = k ≥ 1; 0 at any other x
+    /// (a fraction included).
+    ///
+    /// The power is formed only for k > 1, so p = 1 gives the exact point mass 1 at
+    /// k = 1.
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        IF (x != Math.floor(x)) OR (x < 1.0) THEN {
+            RETURN (0.0)
+        }
+        float64 km1 = x - 1.0
+        // Only a positive exponent may meet a zero base: 0 · ln 0 would be NaN.
+        IF km1 > 0.0 THEN {
+            RETURN (AdvancedMath::SpecialFunctions.exponential(km1 * AdvancedMath::SpecialFunctions.naturalLog(1.0 - .prob)) * .prob)
+        }
+        RETURN (.prob)
+    }
+    /// The Geometric CDF 1 − (1−p)^k at k = ⌊x⌋ for k ≥ 1; 0 below.
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        float64 k = Math.floor(x)
+        IF k < 1.0 THEN {
+            RETURN (0.0)
+        }
+        RETURN (1.0 - AdvancedMath::SpecialFunctions.exponential(k * AdvancedMath::SpecialFunctions.naturalLog(1.0 - .prob)))
+    }
+    /// The Geometric quantile: the smallest k ≥ 1 with cdf(k) ≥ p, by linear search
+    /// from 1.
+    ///
+    /// Cost:    O(k) cdf evaluations — about ln(1−p)/ln(1−prob), large when the success
+    ///          probability is small.
+    /// Fails:   PANIC MathError when p is NaN or outside [0, 1).
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p < 0.0) OR (p >= 1.0) THEN {
+            PANIC MathError("Geometric.quantile: p must be in [0, 1)")
+        }
+        int64 k = 1
+        boolean found = FALSE
+        WHILE NOT found DO {
+            float64 kf = k INTO float64
+            IF cdf(kf) >= p THEN {
+                found = TRUE
+            }
+            ELSE {
+                k = k + 1
+            }
+        }
+        RETURN (k INTO float64)
+    }
+    /// The mean 1/p.
+    ///
+    /// Fails:   never.
+    METHOD mean() RETURNS float64 {
+        RETURN (1.0 / .prob)
+    }
+    /// The variance (1−p)/p².
+    ///
+    /// Fails:   never.
+    METHOD variance() RETURNS float64 {
+        RETURN ((1.0 - .prob) / (.prob * .prob))
+    }
+    /// Draws n variates by inversion: k = max(1, ⌈ln U / ln(1−p)⌉) with
+    /// U = 1 − uniform() in (0, 1].
+    ///
+    /// ln(1−p) is taken from its series −(p + p²/2 + p³/3 + p⁴/4) when p < 1e-4, where
+    /// forming 1 − p first would lose p's low digits; p = 1 makes every draw 1.
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n); one uniform per draw.
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector out := CREATE(n)
+        float64 p = .prob
+        float64 ln1mp = 0.0
+        IF p < 0.0001 THEN {
+            ln1mp = 0.0 - (p + ((p * p) / 2.0) + ((p * p * p) / 3.0) + ((p * p * p * p) / 4.0))
+        }
+        ELSE IF p < 1.0 THEN {
+            ln1mp = AdvancedMath::SpecialFunctions.naturalLog(1.0 - p)
+        }
+        int32 i = 0
+        WHILE i < n DO {
+            float64 k = 1.0
+            // p = 1 leaves ln1mp at 0: the first trial always succeeds.
+            IF p < 1.0 THEN {
+                float64 u = 1.0 - r->uniform()
+                k = Math.ceiling(AdvancedMath::SpecialFunctions.naturalLog(u) / ln1mp)
+                IF k < 1.0 THEN {
+                    k = 1.0
+                }
+            }
+            out->set(i, k)
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

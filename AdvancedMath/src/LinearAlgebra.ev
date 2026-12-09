@@ -1,0 +1,930 @@
+// LinearAlgebra.ev — the FOREIGN-binding linear-algebra namespace for the
+// data-science stack. It holds the module's real-domain scalar helpers
+// alongside the BLAS/LAPACK binds (matmul/dot/solve/…), with all FOREIGN BIND
+// decls kept at the top of this one file.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// squareRoot binds the same libm `sqrt` that the kernel's Math.squareRoot calls
+// internally (Math.ev does `FOREIGN::sqrt(x)` for x ≥ 0 and wraps it as
+// `(sqrt(x), 0)`). Math.squareRoot returns `complex` to stay total over all
+// reals, but a float64 numeric module wants a real→real sqrt without threading
+// complex/number conversions through every norm / std-dev / Box–Muller radius —
+// so this is the one contained real-sqrt everything else routes through, with a
+// result bit-identical to the kernel's. `sqrt` is already declared by the
+// prelude's <cmath>; libm links by default on macOS.
+MODULE AdvancedMath
+
+FOREIGN BIND sqrt(float64 x) RETURNS float64
+
+// ── BLAS (Accelerate) ─────────────────────────────────────────────────────────
+// CBLAS enum constants (CBLAS_ORDER / CBLAS_TRANSPOSE) from <Accelerate/Accelerate.h>,
+// passed as FOREIGN BIND CONSTANT so the bare C symbol carries the header's enum type.
+// Both enums are 32-bit unsigned (the C catalog's `scalars`), so they bind as uint32.
+FOREIGN BIND CONSTANT uint32 CblasColMajor
+FOREIGN BIND CONSTANT uint32 CblasNoTrans
+// void cblas_dgemm(CBLAS_ORDER, CBLAS_TRANSPOSE, CBLAS_TRANSPOSE, m, n, k, alpha,
+//                  const double* A, lda, const double* B, ldb, beta, double* C, ldc)
+FOREIGN BIND cblas_dgemm(uint32 order, uint32 transA, uint32 transB,
+                         int32 m, int32 n, int32 k, float64 alpha,
+                         float64[,] a, int32 lda, float64[,] b, int32 ldb,
+                         float64 beta, LOAD float64[,] c, int32 ldc)
+
+// ── LAPACK (Fortran ABI) ──────────────────────────────────────────────────────
+// Accelerate ships the Fortran LAPACK, not the by-value LAPACKE wrapper, so every
+// scalar is passed by pointer — a 1-element int32[] at the boundary. dgesv_ returns
+// void (status via the `info` out-pointer) and overwrites `a` (LU factors) and `b`
+// (the solution), so both are LOAD; `ipiv` and `info` are LOAD output buffers.
+// void dgesv_(int* n, int* nrhs, double* a, int* lda, int* ipiv, double* b,
+//             int* ldb, int* info)
+FOREIGN BIND dgesv_(int32[] n, int32[] nrhs, LOAD float64[,] a, int32[] lda,
+                    LOAD int32[] ipiv, LOAD float64[,] b, int32[] ldb, LOAD int32[] info)
+
+// void dgelsd_(int* m, int* n, int* nrhs, double* a, int* lda, double* b, int* ldb,
+//   double* s, const double* rcond, int* rank, double* work, int* lwork,
+//   int* iwork, int* info) — divide-and-conquer SVD least-squares. Chosen over
+// dgels because it handles rank-deficient A gracefully (minimum-norm solution +
+// effective rank + singular values), the robust default for a stats/mlearn stack
+// where collinear predictors are common. (dgels' `char* trans` arg is not the
+// reason — a C char* marshals fine as an Envzn String, the File.ev open()
+// pattern.) `lwork = -1` runs a workspace query returning the optimal work size
+// in work[0] and the required iwork size in iwork[0].
+FOREIGN BIND dgelsd_(int32[] m, int32[] n, int32[] nrhs, LOAD float64[,] a, int32[] lda,
+                     LOAD float64[,] b, int32[] ldb, LOAD float64[] s, float64[] rcond,
+                     LOAD int32[] rank, LOAD float64[] work, int32[] lwork,
+                     LOAD int32[] iwork, LOAD int32[] info)
+
+// void dgetrf_(int* m, int* n, double* a, int* lda, int* ipiv, int* info) — LU
+// factorization; ipiv is output. void dgetri_(int* n, double* a, int* lda,
+// int* ipiv, double* work, int* lwork, int* info) — inverse from the LU factors;
+// ipiv is input here (holds the dgetrf pivots), work/lwork is a workspace query.
+FOREIGN BIND dgetrf_(int32[] m, int32[] n, LOAD float64[,] a, int32[] lda,
+                     LOAD int32[] ipiv, LOAD int32[] info)
+FOREIGN BIND dgetri_(int32[] n, LOAD float64[,] a, int32[] lda, int32[] ipiv,
+                     LOAD float64[] work, int32[] lwork, LOAD int32[] info)
+
+// Char-arg LAPACK — `uplo`/`jobz` bind as Envzn String -> const char* (the
+// File.ev open() pattern). dpotrf = Cholesky (uplo 'L'); dsyevd = symmetric
+// eigendecomposition (jobz 'N' = values only), whose lwork=-1/liwork=-1 query
+// returns the work size in work[0] and the iwork size in iwork[0].
+// void dpotrf_(char* uplo, int* n, double* a, int* lda, int* info)
+FOREIGN BIND dpotrf_(String uplo, int32[] n, LOAD float64[,] a, int32[] lda, LOAD int32[] info)
+// void dsyevd_(char* jobz, char* uplo, int* n, double* a, int* lda, double* w,
+//   double* work, int* lwork, int* iwork, int* liwork, int* info)
+FOREIGN BIND dsyevd_(String jobz, String uplo, int32[] n, LOAD float64[,] a, int32[] lda,
+                     LOAD float64[] w, LOAD float64[] work, int32[] lwork,
+                     LOAD int32[] iwork, int32[] liwork, LOAD int32[] info)
+
+// void dgeqrf_(int* m, int* n, double* a, int* lda, double* tau, double* work,
+//   int* lwork, int* info) — QR: R in the upper triangle, Householder reflectors
+// below + tau. void dorgqr_(int* m, int* n, int* k, double* a, int* lda,
+//   double* tau, double* work, int* lwork, int* info) — form the orthonormal Q
+// from those reflectors (tau is input). Both char-free, each with a work query.
+FOREIGN BIND dgeqrf_(int32[] m, int32[] n, LOAD float64[,] a, int32[] lda,
+                     LOAD float64[] tau, LOAD float64[] work, int32[] lwork, LOAD int32[] info)
+FOREIGN BIND dorgqr_(int32[] m, int32[] n, int32[] k, LOAD float64[,] a, int32[] lda,
+                     float64[] tau, LOAD float64[] work, int32[] lwork, LOAD int32[] info)
+
+// void dgesdd_(char* jobz, int* m, int* n, double* a, int* lda, double* s,
+//   double* u, int* ldu, double* vt, int* ldvt, double* work, int* lwork,
+//   int* iwork, int* info) — divide-and-conquer SVD. jobz='N' = singular values
+// only (u/vt unreferenced — passed as size-1 dummies); iwork is 8*min(m,n).
+FOREIGN BIND dgesdd_(String jobz, int32[] m, int32[] n, LOAD float64[,] a, int32[] lda,
+                     LOAD float64[] s, LOAD float64[,] u, int32[] ldu, LOAD float64[,] vt, int32[] ldvt,
+                     LOAD float64[] work, int32[] lwork, LOAD int32[] iwork, LOAD int32[] info)
+
+NAMESPACE LinearAlgebra {
+    /// Narrows an N-D extent to the `int` the BLAS/LAPACK boundary takes.
+    ///
+    /// An extent is an `int64` in the language (2026-09-08: the whole
+    /// `rank`/`dim`/`size` family is), and the C ABI of `cblas_dgemm` / `dgesv_` /
+    /// … takes an `int`. The narrowing happens HERE, once, and fallibly: an
+    /// extent past the C `int` range cannot be handed to BLAS at all, so it is a
+    /// caller defect and PANICs like every other shape mismatch in this
+    /// namespace. Every `int32 m = a->dim(0)` in this file reads
+    /// `blasInt(a->dim(0))`.
+    ///
+    /// Fails:   PANIC LinearAlgebraError when extent is outside the int32 range.
+    PRIVATE METHOD blasInt(int64 extent) RETURNS int32 {
+        int32 narrowed = 0
+        IF extent AS int32 THEN { narrowed = $RETURNED }
+        ELSE {
+            PANIC LinearAlgebraError("LinearAlgebra: an extent exceeds the BLAS/LAPACK int range")
+        }
+        RETURN (narrowed)
+    }
+
+    /// The real square root of a non-negative real, via libm `sqrt`.
+    ///
+    /// Negatives are a caller defect (norm / variance / standard deviation are
+    /// ≥ 0 by construction), so this PANICs rather than returning a fallible
+    /// status — keeping call sites a clean `float64 r = LinearAlgebra.squareRoot(x)`.
+    ///
+    /// Expects: x >= 0.
+    /// Returns: NaN when x is NaN (it passes the negative check).
+    /// Fails:   PANIC LinearAlgebraError when x < 0.
+    METHOD squareRoot(float64 x) RETURNS float64 {
+        IF x < 0.0 THEN {
+            PANIC LinearAlgebraError("LinearAlgebra.squareRoot of a negative value")
+        }
+        float64 root = FOREIGN::sqrt(x)
+        RETURN (root)
+    }
+
+    /// Returns the matrix product A·B, via Accelerate `cblas_dgemm`.
+    ///
+    /// Works straight over the column-major `float64[,]` buffers — zero shim,
+    /// zero repack, since column-major storage IS the BLAS ABI (leading
+    /// dimension = row count).
+    ///
+    /// Expects: a is m×k and b is k×n.
+    /// Returns: a fresh m×n array; all zeros when k is 0, and empty when m or n is
+    ///          0 (no BLAS call is made for a 0 extent).
+    /// Cost:    one cblas_dgemm call, O(m·k·n).
+    /// Fails:   PANIC LinearAlgebraError when the shared inner dimension differs;
+    ///          PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD matmul(REFERENCE float64[,] a, REFERENCE float64[,] b) RETURNS float64[,] {
+        int32 m = blasInt(a->dim(0))
+        int32 k = blasInt(a->dim(1))
+        IF k != b->dim(0) THEN {
+            PANIC LinearAlgebraError("matmul: inner dimensions disagree")
+        }
+        int32 n = blasInt(b->dim(1))
+        // A 0 extent is a well-defined product BLAS need not see: an m×n of zeros.
+        IF (m == 0) OR (n == 0) OR (k == 0) THEN {
+            float64[m, n] zeros
+            zeros->fill(0.0)
+            RETURN (zeros)
+        }
+        float64[m, n] c
+        FOREIGN::cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                             m, n, k, 1.0, a, m, b, k, 0.0, c, m)
+        RETURN (c)
+    }
+
+    /// Solves the square linear system A·X = B for X, via LAPACK `dgesv`.
+    ///
+    /// The inputs are copied first; neither is changed.
+    ///
+    /// Expects: A is n×n and B is n×nrhs.
+    /// Returns: the n×nrhs solution X, or a STATUS; the empty n×nrhs X (success)
+    ///          when n or nrhs is 0.
+    /// Cost:    one dgesv call (LU with partial pivoting), O(n³).
+    /// Fails:   STATUS FAILURE when A is singular (LAPACK `info > 0` — a
+    ///          recoverable numeric outcome, not a defect), carrying info as its code;
+    ///          PANIC LinearAlgebraError when A is not square, B's row count differs
+    ///          from A's, or an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD solve(REFERENCE float64[,] a, REFERENCE float64[,] b) RETURNS (float64[,] x | STATUS status) {
+        int32 order = blasInt(a->dim(0))
+        IF a->dim(1) != order THEN {
+            PANIC LinearAlgebraError("solve: coefficient matrix must be square")
+        }
+        IF b->dim(0) != order THEN {
+            PANIC LinearAlgebraError("solve: right-hand side row count must match A")
+        }
+        int32 rhs = blasInt(b->dim(1))
+        // A 0 extent has the empty solution; LAPACK need not see it.
+        IF (order == 0) OR (rhs == 0) THEN {
+            float64[order, rhs] emptySolution
+            x := emptySolution
+            RETURN (x)
+        }
+
+        // dgesv overwrites A (with LU) and B (with the solution) — work on copies
+        // so the caller's inputs survive. `:=` deep-copies an ND array.
+        float64[,] aWork := DUPLICATE a
+        float64[,] xWork := DUPLICATE b
+
+        // Fortran ABI: each scalar is a 1-element int32[]. ipiv (length order) and
+        // info are OUTPUT buffers, pre-sized on the Envzn side (the foreign write
+        // via mutable_data bypasses high-water growth).
+        int32[] nBuf
+        nBuf[0] = order
+        int32[] nrhsBuf
+        nrhsBuf[0] = rhs
+        int32[] ldaBuf
+        ldaBuf[0] = order
+        int32[] ldbBuf
+        ldbBuf[0] = order
+        int32[] ipiv
+        int32 p = 0
+        WHILE p < order DO {
+            ipiv[p] = 0
+            p = p + 1
+        }
+        int32[] infoBuf
+        infoBuf[0] = 0
+
+        FOREIGN::dgesv_(nBuf, nrhsBuf, aWork, ldaBuf, ipiv, xWork, ldbBuf, infoBuf)
+
+        int32 info = infoBuf[0]
+        IF info > 0 THEN {
+            status = FAILURE(("solve: matrix is singular (U[$1,$1] is zero)")->format(info), info)
+            RETURN (status)
+        }
+        IF info < 0 THEN {
+            UNREACHABLE! => "dgesv reported an illegal argument — marshalling is analyzer-checked"
+        }
+        x := xWork
+        RETURN (x)
+    }
+
+    /// Returns the least-squares solution of A·X ≈ B (minimizing ‖A·X − B‖₂),
+    /// via LAPACK `dgelsd`.
+    ///
+    /// Divide-and-conquer SVD — robust, and handles a rank-deficient A. The
+    /// inputs are copied first; neither is changed.
+    ///
+    /// Expects: A is m×n and B is m×nrhs.
+    /// Returns: the n×nrhs minimum-norm solution X, or a STATUS; an n×nrhs of zeros
+    ///          (success) when m, n or nrhs is 0.
+    /// Cost:    two dgelsd calls (a workspace query, then the solve).
+    /// Fails:   STATUS FAILURE when the SVD does not converge (info > 0 — rare,
+    ///          recoverable), carrying info as its code;
+    ///          PANIC LinearAlgebraError when B's row count differs from A's, or an
+    ///          extent exceeds the BLAS/LAPACK int32 range.
+    METHOD lstsq(REFERENCE float64[,] a, REFERENCE float64[,] b) RETURNS (float64[,] x | STATUS status) {
+        int32 m = blasInt(a->dim(0))
+        int32 n = blasInt(a->dim(1))
+        IF b->dim(0) != m THEN {
+            PANIC LinearAlgebraError("lstsq: right-hand side row count must match A rows")
+        }
+        int32 nrhs = blasInt(b->dim(1))
+        // A 0 extent: with no equations or no unknowns the minimum-norm solution is 0.
+        IF (m == 0) OR (n == 0) OR (nrhs == 0) THEN {
+            float64[n, nrhs] zeroSolution
+            zeroSolution->fill(0.0)
+            x := zeroSolution
+            RETURN (x)
+        }
+        int32 minmn = m
+        IF n < m THEN {
+            minmn = n
+        }
+        int32 ldb = m
+        IF n > m THEN {
+            ldb = n
+        }
+
+        // dgelsd overwrites A, and returns the solution in B's first n rows — but
+        // B must be sized max(m,n)×nrhs, so copy the RHS into a padded buffer.
+        float64[,] aWork := DUPLICATE a
+        float64[ldb, nrhs] bWork
+        int32 i = 0
+        WHILE i < m DO {
+            int32 j = 0
+            WHILE j < nrhs DO {
+                bWork[i, j] = b[i, j]
+                j = j + 1
+            }
+            i = i + 1
+        }
+
+        // Fortran scalars as 1-element int32[]; s/rank/info/work/iwork are outputs
+        // and must be pre-sized Envzn-side (the foreign write bypasses growth).
+        int32[] mBuf
+        mBuf[0] = m
+        int32[] nBuf
+        nBuf[0] = n
+        int32[] nrhsBuf
+        nrhsBuf[0] = nrhs
+        int32[] ldaBuf
+        ldaBuf[0] = m
+        int32[] ldbBuf
+        ldbBuf[0] = ldb
+        float64[] s
+        int32 si = 0
+        WHILE si < minmn DO {
+            s[si] = 0.0
+            si = si + 1
+        }
+        float64[] rcond
+        rcond[0] = 0.0 - 1.0
+        int32[] rank
+        rank[0] = 0
+        int32[] infoBuf
+        infoBuf[0] = 0
+
+        // Pass 1 — workspace query: work[0] ← optimal lwork, iwork[0] ← liwork.
+        float64[] work0
+        work0[0] = 0.0
+        int32[] iwork0
+        iwork0[0] = 0
+        int32[] lworkQ
+        lworkQ[0] = 0 - 1
+        FOREIGN::dgelsd_(mBuf, nBuf, nrhsBuf, aWork, ldaBuf, bWork, ldbBuf, s, rcond, rank, work0, lworkQ, iwork0, infoBuf)
+        float64 wf = work0[0]
+        int32 lw = 0
+        IF wf AS int32 THEN {
+            lw = $=
+        }
+        ELSE {
+            UNREACHABLE! => "dgelsd optimal lwork fits int32"
+        }
+        int32 liw = iwork0[0]
+
+        // Pass 2 — allocate the reported workspaces and solve.
+        float64[] work
+        int32 wi = 0
+        WHILE wi < lw DO {
+            work[wi] = 0.0
+            wi = wi + 1
+        }
+        int32[] iwork
+        int32 ii = 0
+        WHILE ii < liw DO {
+            iwork[ii] = 0
+            ii = ii + 1
+        }
+        int32[] lworkBuf
+        lworkBuf[0] = lw
+        FOREIGN::dgelsd_(mBuf, nBuf, nrhsBuf, aWork, ldaBuf, bWork, ldbBuf, s, rcond, rank, work, lworkBuf, iwork, infoBuf)
+
+        int32 info = infoBuf[0]
+        IF info > 0 THEN {
+            status = FAILURE(("lstsq: SVD did not converge ($1 off-diagonal elements)")->format(info), info)
+            RETURN (status)
+        }
+        IF info < 0 THEN {
+            UNREACHABLE! => "dgelsd reported an illegal argument — marshalling is analyzer-checked"
+        }
+
+        // The solution is the first n rows of bWork.
+        float64[n, nrhs] result
+        int32 ri = 0
+        WHILE ri < n DO {
+            int32 rj = 0
+            WHILE rj < nrhs DO {
+                result[ri, rj] = bWork[ri, rj]
+                rj = rj + 1
+            }
+            ri = ri + 1
+        }
+        x := result
+        RETURN (x)
+    }
+
+    /// Returns the inverse of a square matrix A, via LAPACK `dgetrf` (LU) + `dgetri`.
+    ///
+    /// DELIBERATELY a last resort: to solve A·X = B, use `solve` (or `lstsq`),
+    /// never `inv(A) · B` — forming the inverse is slower and numerically worse
+    /// than solving directly. The input is copied first and not changed.
+    ///
+    /// Returns: A⁻¹, or a STATUS; the 0×0 inverse (success) for a 0×0 A.
+    /// Cost:    one dgetrf call and two dgetri calls (a workspace query, then the
+    ///          inverse), O(n³).
+    /// Fails:   STATUS FAILURE when A is singular (recoverable), carrying info as
+    ///          its code;
+    ///          PANIC LinearAlgebraError when A is not square, or an extent exceeds
+    ///          the BLAS/LAPACK int32 range.
+    METHOD inv(REFERENCE float64[,] a) RETURNS (float64[,] x | STATUS status) {
+        int32 n = blasInt(a->dim(0))
+        IF a->dim(1) != n THEN {
+            PANIC LinearAlgebraError("inv: matrix must be square")
+        }
+        IF n == 0 THEN {
+            float64[n, n] emptyInverse
+            x := emptyInverse
+            RETURN (x)
+        }
+        float64[,] aWork := DUPLICATE a
+        int32[] nBuf
+        nBuf[0] = n
+        int32[] ldaBuf
+        ldaBuf[0] = n
+        int32[] ipiv
+        int32 pi = 0
+        WHILE pi < n DO {
+            ipiv[pi] = 0
+            pi = pi + 1
+        }
+        int32[] infoBuf
+        infoBuf[0] = 0
+
+        // LU factorization (m = n = n for a square matrix).
+        FOREIGN::dgetrf_(nBuf, nBuf, aWork, ldaBuf, ipiv, infoBuf)
+        int32 luInfo = infoBuf[0]
+        IF luInfo > 0 THEN {
+            status = FAILURE(("inv: matrix is singular (U[$1,$1] is zero)")->format(luInfo), luInfo)
+            RETURN (status)
+        }
+        IF luInfo < 0 THEN {
+            UNREACHABLE! => "dgetrf reported an illegal argument — marshalling is analyzer-checked"
+        }
+
+        // Inverse from the LU factors — workspace query, then compute in place.
+        infoBuf[0] = 0
+        float64[] work0
+        work0[0] = 0.0
+        int32[] lworkQ
+        lworkQ[0] = 0 - 1
+        FOREIGN::dgetri_(nBuf, aWork, ldaBuf, ipiv, work0, lworkQ, infoBuf)
+        float64 wf = work0[0]
+        int32 lw = 0
+        IF wf AS int32 THEN {
+            lw = $=
+        }
+        ELSE {
+            UNREACHABLE! => "dgetri optimal lwork fits int32"
+        }
+        float64[] work
+        int32 wi = 0
+        WHILE wi < lw DO {
+            work[wi] = 0.0
+            wi = wi + 1
+        }
+        int32[] lworkBuf
+        lworkBuf[0] = lw
+        FOREIGN::dgetri_(nBuf, aWork, ldaBuf, ipiv, work, lworkBuf, infoBuf)
+        int32 invInfo = infoBuf[0]
+        IF invInfo > 0 THEN {
+            status = FAILURE(("inv: matrix is singular (U[$1,$1] is zero)")->format(invInfo), invInfo)
+            RETURN (status)
+        }
+        IF invInfo < 0 THEN {
+            UNREACHABLE! => "dgetri reported an illegal argument — marshalling is analyzer-checked"
+        }
+        x := aWork
+        RETURN (x)
+    }
+
+    /// Returns the Cholesky factor of a symmetric positive-definite A: the
+    /// lower-triangular L with A = L·Lᵀ (LAPACK `dpotrf`, uplo 'L').
+    ///
+    /// Reads A's lower triangle; the input is copied first and not changed.
+    ///
+    /// Returns: L with its strict upper triangle zeroed, or a STATUS; the 0×0 L
+    ///          (success) for a 0×0 A.
+    /// Cost:    one dpotrf call, O(n³).
+    /// Fails:   STATUS FAILURE when A is not positive definite (info > 0 — the
+    ///          recoverable not-PD branch, e.g. a ridge/PSD guard), carrying info
+    ///          as its code;
+    ///          PANIC LinearAlgebraError when A is not square, or an extent exceeds
+    ///          the BLAS/LAPACK int32 range.
+    METHOD cholesky(REFERENCE float64[,] a) RETURNS (float64[,] x | STATUS status) {
+        int32 n = blasInt(a->dim(0))
+        IF a->dim(1) != n THEN {
+            PANIC LinearAlgebraError("cholesky: matrix must be square")
+        }
+        IF n == 0 THEN {
+            float64[n, n] emptyFactor
+            x := emptyFactor
+            RETURN (x)
+        }
+        float64[,] aWork := DUPLICATE a
+        int32[] nBuf
+        nBuf[0] = n
+        int32[] ldaBuf
+        ldaBuf[0] = n
+        int32[] infoBuf
+        infoBuf[0] = 0
+        FOREIGN::dpotrf_("L", nBuf, aWork, ldaBuf, infoBuf)
+        int32 info = infoBuf[0]
+        IF info > 0 THEN {
+            status = FAILURE(("cholesky: matrix is not positive definite (leading minor $1)")->format(info), info)
+            RETURN (status)
+        }
+        IF info < 0 THEN {
+            UNREACHABLE! => "dpotrf reported an illegal argument — marshalling is analyzer-checked"
+        }
+        // dpotrf leaves the strict upper triangle untouched — zero it for a clean L.
+        float64[n, n] result
+        int32 ci = 0
+        WHILE ci < n DO {
+            int32 cj = 0
+            WHILE cj < n DO {
+                IF cj <= ci THEN {
+                    result[ci, cj] = aWork[ci, cj]
+                }
+                ELSE {
+                    result[ci, cj] = 0.0
+                }
+                cj = cj + 1
+            }
+            ci = ci + 1
+        }
+        x := result
+        RETURN (x)
+    }
+
+    /// Returns the eigenvalues of a symmetric matrix A, ascending, via LAPACK
+    /// `dsyevd` (jobz 'N' — values only, reading A's upper triangle).
+    ///
+    /// All eigenvalues are ≥ 0 iff A is positive semidefinite. The input is
+    /// copied first and not changed.
+    ///
+    /// Returns: the n eigenvalues as a float64[], or a STATUS; an empty float64[]
+    ///          (success) for a 0×0 A.
+    /// Cost:    two dsyevd calls (a workspace query, then the solve), O(n³).
+    /// Fails:   STATUS FAILURE when the algorithm does not converge (info > 0 —
+    ///          rare), carrying info as its code;
+    ///          PANIC LinearAlgebraError when A is not square, or an extent exceeds
+    ///          the BLAS/LAPACK int32 range.
+    METHOD eigh(REFERENCE float64[,] a) RETURNS (float64[] values | STATUS status) {
+        int32 n = blasInt(a->dim(0))
+        IF a->dim(1) != n THEN {
+            PANIC LinearAlgebraError("eigh: matrix must be square")
+        }
+        IF n == 0 THEN {
+            float64[] noEigenvalues
+            values := noEigenvalues
+            RETURN (values)
+        }
+        float64[,] aWork := DUPLICATE a
+        int32[] nBuf
+        nBuf[0] = n
+        int32[] ldaBuf
+        ldaBuf[0] = n
+        float64[] w
+        int32 wpi = 0
+        WHILE wpi < n DO {
+            w[wpi] = 0.0
+            wpi = wpi + 1
+        }
+        int32[] infoBuf
+        infoBuf[0] = 0
+
+        // Pass 1 — query both workspaces (lwork = liwork = -1).
+        float64[] work0
+        work0[0] = 0.0
+        int32[] iwork0
+        iwork0[0] = 0
+        int32[] lworkQ
+        lworkQ[0] = 0 - 1
+        int32[] liworkQ
+        liworkQ[0] = 0 - 1
+        FOREIGN::dsyevd_("N", "U", nBuf, aWork, ldaBuf, w, work0, lworkQ, iwork0, liworkQ, infoBuf)
+        float64 wf = work0[0]
+        int32 lw = 0
+        IF wf AS int32 THEN {
+            lw = $=
+        }
+        ELSE {
+            UNREACHABLE! => "dsyevd optimal lwork fits int32"
+        }
+        int32 liw = iwork0[0]
+        IF liw < 1 THEN {
+            liw = 1
+        }
+
+        // Pass 2 — allocate and compute.
+        float64[] work
+        int32 wi = 0
+        WHILE wi < lw DO {
+            work[wi] = 0.0
+            wi = wi + 1
+        }
+        int32[] iwork
+        int32 ii = 0
+        WHILE ii < liw DO {
+            iwork[ii] = 0
+            ii = ii + 1
+        }
+        int32[] lworkBuf
+        lworkBuf[0] = lw
+        int32[] liworkBuf
+        liworkBuf[0] = liw
+        FOREIGN::dsyevd_("N", "U", nBuf, aWork, ldaBuf, w, work, lworkBuf, iwork, liworkBuf, infoBuf)
+        int32 info = infoBuf[0]
+        IF info > 0 THEN {
+            status = FAILURE(("eigh: eigenvalue algorithm did not converge ($1)")->format(info), info)
+            RETURN (status)
+        }
+        IF info < 0 THEN {
+            UNREACHABLE! => "dsyevd reported an illegal argument — marshalling is analyzer-checked"
+        }
+        float64[] result
+        int32 ei = 0
+        WHILE ei < n DO {
+            float64 ev = w[ei]
+            result[ei] = ev
+            ei = ei + 1
+        }
+        values := result
+        RETURN (values)
+    }
+
+    /// Returns the economy QR factorization A = Q·R, via LAPACK `dgeqrf` + `dorgqr`.
+    ///
+    /// QR always exists, so this is a comma multi-return (both slots always
+    /// populated) — a Q-only caller discards R with `$?`. The input is copied
+    /// first and not changed.
+    ///
+    /// Returns: for an m×n A with k = min(m,n), Q (m×k, orthonormal columns,
+    ///          QᵀQ = I) and R (k×n, upper-trapezoidal); when k is 0, the empty m×0 Q
+    ///          and 0×n R.
+    /// Cost:    two dgeqrf and two dorgqr calls (each a workspace query, then
+    ///          the work).
+    /// Fails:   PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD qr(REFERENCE float64[,] a) RETURNS (float64[,] q, float64[,] r) {
+        int32 m = blasInt(a->dim(0))
+        int32 n = blasInt(a->dim(1))
+        int32 k = m
+        IF n < m THEN {
+            k = n
+        }
+        // k = 0: no reflectors to form — the factors are empty, LAPACK need not see them.
+        IF k == 0 THEN {
+            float64[m, k] emptyQ
+            float64[k, n] emptyR
+            q := emptyQ
+            r := emptyR
+            RETURN (q, r)
+        }
+        float64[,] aWork := DUPLICATE a
+        int32[] mBuf
+        mBuf[0] = m
+        int32[] nBuf
+        nBuf[0] = n
+        int32[] kBuf
+        kBuf[0] = k
+        int32[] ldaBuf
+        ldaBuf[0] = m
+        float64[] tau
+        int32 ti = 0
+        WHILE ti < k DO {
+            tau[ti] = 0.0
+            ti = ti + 1
+        }
+        int32[] infoBuf
+        infoBuf[0] = 0
+
+        // dgeqrf — factor (query, then compute).
+        float64[] q0
+        q0[0] = 0.0
+        int32[] lworkQ1
+        lworkQ1[0] = 0 - 1
+        FOREIGN::dgeqrf_(mBuf, nBuf, aWork, ldaBuf, tau, q0, lworkQ1, infoBuf)
+        float64 wf1 = q0[0]
+        int32 lw1 = 0
+        IF wf1 AS int32 THEN {
+            lw1 = $=
+        }
+        ELSE {
+            UNREACHABLE! => "dgeqrf optimal lwork fits int32"
+        }
+        float64[] work1
+        int32 w1i = 0
+        WHILE w1i < lw1 DO {
+            work1[w1i] = 0.0
+            w1i = w1i + 1
+        }
+        int32[] lwork1
+        lwork1[0] = lw1
+        FOREIGN::dgeqrf_(mBuf, nBuf, aWork, ldaBuf, tau, work1, lwork1, infoBuf)
+        IF infoBuf[0] < 0 THEN {
+            UNREACHABLE! => "dgeqrf reported an illegal argument"
+        }
+
+        // Extract R (k×n upper-trapezoidal) NOW — dorgqr below overwrites aWork
+        // with Q, so R must be read out of the dgeqrf result first.
+        float64[k, n] rMat
+        int32 rmi = 0
+        WHILE rmi < k DO {
+            int32 rmj = 0
+            WHILE rmj < n DO {
+                IF rmj >= rmi THEN {
+                    rMat[rmi, rmj] = aWork[rmi, rmj]
+                }
+                ELSE {
+                    rMat[rmi, rmj] = 0.0
+                }
+                rmj = rmj + 1
+            }
+            rmi = rmi + 1
+        }
+
+        // dorgqr — form the m×k Q into aWork's first k columns (query, then compute).
+        infoBuf[0] = 0
+        float64[] q1
+        q1[0] = 0.0
+        int32[] lworkQ2
+        lworkQ2[0] = 0 - 1
+        FOREIGN::dorgqr_(mBuf, kBuf, kBuf, aWork, ldaBuf, tau, q1, lworkQ2, infoBuf)
+        float64 wf2 = q1[0]
+        int32 lw2 = 0
+        IF wf2 AS int32 THEN {
+            lw2 = $=
+        }
+        ELSE {
+            UNREACHABLE! => "dorgqr optimal lwork fits int32"
+        }
+        float64[] work2
+        int32 w2i = 0
+        WHILE w2i < lw2 DO {
+            work2[w2i] = 0.0
+            w2i = w2i + 1
+        }
+        int32[] lwork2
+        lwork2[0] = lw2
+        FOREIGN::dorgqr_(mBuf, kBuf, kBuf, aWork, ldaBuf, tau, work2, lwork2, infoBuf)
+        IF infoBuf[0] < 0 THEN {
+            UNREACHABLE! => "dorgqr reported an illegal argument"
+        }
+
+        // Q is the first k columns of aWork.
+        float64[m, k] qResult
+        int32 qi = 0
+        WHILE qi < m DO {
+            int32 qj = 0
+            WHILE qj < k DO {
+                qResult[qi, qj] = aWork[qi, qj]
+                qj = qj + 1
+            }
+            qi = qi + 1
+        }
+        q := qResult
+        r := rMat
+        RETURN (q, r)
+    }
+
+    /// Returns the singular values of A, descending, via LAPACK `dgesdd`
+    /// (jobz 'N' — values only).
+    ///
+    /// The variance magnitudes `pca` reads and the numerical rank both come from
+    /// these. The input is copied first and not changed.
+    ///
+    /// Returns: the min(m,n) singular values as a float64[], or a STATUS; an empty
+    ///          float64[] (success) when m or n is 0.
+    /// Cost:    two dgesdd calls (a workspace query, then the SVD).
+    /// Fails:   STATUS FAILURE when the SVD does not converge (info > 0 — rare),
+    ///          carrying info as its code;
+    ///          PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD svd(REFERENCE float64[,] a) RETURNS (float64[] values | STATUS status) {
+        int32 m = blasInt(a->dim(0))
+        int32 n = blasInt(a->dim(1))
+        int32 minmn = m
+        IF n < m THEN {
+            minmn = n
+        }
+        IF minmn == 0 THEN {
+            float64[] noSingularValues
+            values := noSingularValues
+            RETURN (values)
+        }
+        float64[,] aWork := DUPLICATE a
+        int32[] mBuf
+        mBuf[0] = m
+        int32[] nBuf
+        nBuf[0] = n
+        int32[] ldaBuf
+        ldaBuf[0] = m
+        float64[] s
+        int32 spi = 0
+        WHILE spi < minmn DO {
+            s[spi] = 0.0
+            spi = spi + 1
+        }
+        // jobz='N' leaves u/vt unreferenced — 1×1 dummies with ldu=ldvt=1.
+        float64[1,1] u
+        int32[] lduBuf
+        lduBuf[0] = 1
+        float64[1,1] vt
+        int32[] ldvtBuf
+        ldvtBuf[0] = 1
+        int32[] iwork
+        int32 iwsize = 8 * minmn
+        int32 iwi = 0
+        WHILE iwi < iwsize DO {
+            iwork[iwi] = 0
+            iwi = iwi + 1
+        }
+        int32[] infoBuf
+        infoBuf[0] = 0
+
+        // Workspace query, then compute.
+        float64[] work0
+        work0[0] = 0.0
+        int32[] lworkQ
+        lworkQ[0] = 0 - 1
+        FOREIGN::dgesdd_("N", mBuf, nBuf, aWork, ldaBuf, s, u, lduBuf, vt, ldvtBuf, work0, lworkQ, iwork, infoBuf)
+        float64 wf = work0[0]
+        int32 lw = 0
+        IF wf AS int32 THEN {
+            lw = $=
+        }
+        ELSE {
+            UNREACHABLE! => "dgesdd optimal lwork fits int32"
+        }
+        float64[] work
+        int32 wi = 0
+        WHILE wi < lw DO {
+            work[wi] = 0.0
+            wi = wi + 1
+        }
+        int32[] lworkBuf
+        lworkBuf[0] = lw
+        FOREIGN::dgesdd_("N", mBuf, nBuf, aWork, ldaBuf, s, u, lduBuf, vt, ldvtBuf, work, lworkBuf, iwork, infoBuf)
+        int32 info = infoBuf[0]
+        IF info > 0 THEN {
+            status = FAILURE(("svd: did not converge ($1)")->format(info), info)
+            RETURN (status)
+        }
+        IF info < 0 THEN {
+            UNREACHABLE! => "dgesdd reported an illegal argument — marshalling is analyzer-checked"
+        }
+        float64[] result
+        int32 ri = 0
+        WHILE ri < minmn DO {
+            float64 sv = s[ri]
+            result[ri] = sv
+            ri = ri + 1
+        }
+        values := result
+        RETURN (values)
+    }
+
+    /// Returns the full economy SVD A = U·Σ·Vᵀ, via LAPACK `dgesdd` (jobz 'S').
+    ///
+    /// Use `svd` when only the singular values are needed (cheaper — jobz 'N').
+    /// The input is copied first and not changed.
+    ///
+    /// Returns: an SvdResult wrapping U (m×min(m,n)), the descending singular
+    ///          values, and Vᵀ (min(m,n)×n), or a STATUS; when m or n is 0, the
+    ///          empty m×0 U, no singular values, and the empty 0×n Vᵀ (success).
+    /// Cost:    two dgesdd calls (a workspace query, then the SVD).
+    /// Fails:   STATUS FAILURE when the SVD does not converge (info > 0),
+    ///          carrying info as its code;
+    ///          PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD svdFull(REFERENCE float64[,] a) RETURNS (SvdResult result | STATUS status) {
+        int32 m = blasInt(a->dim(0))
+        int32 n = blasInt(a->dim(1))
+        int32 minmn = m
+        IF n < m THEN {
+            minmn = n
+        }
+        IF minmn == 0 THEN {
+            float64[m, minmn] emptyU
+            float64[] emptyS
+            float64[minmn, n] emptyVt
+            result := CREATE SvdResult(emptyU, emptyS, emptyVt)
+            RETURN (result)
+        }
+        float64[,] aWork := DUPLICATE a
+        int32[] mBuf
+        mBuf[0] = m
+        int32[] nBuf
+        nBuf[0] = n
+        int32[] ldaBuf
+        ldaBuf[0] = m
+        float64[] s
+        int32 spi = 0
+        WHILE spi < minmn DO {
+            s[spi] = 0.0
+            spi = spi + 1
+        }
+        // jobz='S' (economy): U is m×minmn (ldu=m), Vᵀ is minmn×n (ldvt=minmn).
+        // These ND outputs are full-size at declaration (no high-water pre-sizing).
+        float64[m, minmn] u
+        int32[] lduBuf
+        lduBuf[0] = m
+        float64[minmn, n] vt
+        int32[] ldvtBuf
+        ldvtBuf[0] = minmn
+        int32[] iwork
+        int32 iwsize = 8 * minmn
+        int32 iwi = 0
+        WHILE iwi < iwsize DO {
+            iwork[iwi] = 0
+            iwi = iwi + 1
+        }
+        int32[] infoBuf
+        infoBuf[0] = 0
+
+        // Workspace query, then compute.
+        float64[] work0
+        work0[0] = 0.0
+        int32[] lworkQ
+        lworkQ[0] = 0 - 1
+        FOREIGN::dgesdd_("S", mBuf, nBuf, aWork, ldaBuf, s, u, lduBuf, vt, ldvtBuf, work0, lworkQ, iwork, infoBuf)
+        float64 wf = work0[0]
+        int32 lw = 0
+        IF wf AS int32 THEN {
+            lw = $=
+        }
+        ELSE {
+            UNREACHABLE! => "dgesdd optimal lwork fits int32"
+        }
+        float64[] work
+        int32 wi = 0
+        WHILE wi < lw DO {
+            work[wi] = 0.0
+            wi = wi + 1
+        }
+        int32[] lworkBuf
+        lworkBuf[0] = lw
+        FOREIGN::dgesdd_("S", mBuf, nBuf, aWork, ldaBuf, s, u, lduBuf, vt, ldvtBuf, work, lworkBuf, iwork, infoBuf)
+        int32 info = infoBuf[0]
+        IF info > 0 THEN {
+            status = FAILURE(("svdFull: did not converge ($1)")->format(info), info)
+            RETURN (status)
+        }
+        IF info < 0 THEN {
+            UNREACHABLE! => "dgesdd reported an illegal argument — marshalling is analyzer-checked"
+        }
+        result := CREATE SvdResult(u, s, vt)
+        RETURN (result)
+    }
+}

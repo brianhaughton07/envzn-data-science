@@ -1,0 +1,11 @@
+{
+  "name": "statstest",
+  "version": "1.0.0",
+  "target": "executable",
+  "entrypoint": "statstest::Main::start",
+  "dependencies": [
+    { "name": "stats", "path": "../" },
+    { "name": "AdvancedMath", "path": "../../AdvancedMath" },
+    { "name": "evTest", "path": "../../evTest" }
+  ]
+}

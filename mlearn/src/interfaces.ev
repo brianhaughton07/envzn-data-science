@@ -1,0 +1,82 @@
+// interfaces.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// interfaces.ev — the mlearn module's reserved INTERFACE declarations.
+MODULE mlearn
+
+/// Fitted — a trained model. `predict` scores new observations, `coefficients`
+/// returns the fitted parameters (intercept first when the model has one), and
+/// `residuals` the training-set residuals y − ŷ.
+/// `predict` can fail on a shape mismatch, so it returns pipe-XOR. `coefficients`
+/// and `residuals` are pure accessors over already-fitted state — they cannot
+/// fail, so they stay bare.
+INTERFACE Fitted {
+    /// Predicts y for each row of x.
+    ///
+    /// Expects: x carries the feature columns the model was fitted on, in the same order.
+    /// Returns: a Vector of x->rows() predictions, or a STATUS.
+    /// Fails:   STATUS FAILURE when x->columns() differs from the number of feature columns
+    ///          the model was fitted on ("<Class>.predict: x has <c> columns, the model
+    ///          was fitted on <p>"), or when x holds a value the model cannot score (see
+    ///          each implementation); every implementation checks the width.
+    METHOD predict(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Vector result | STATUS s)
+    /// The fitted parameters, intercept first when the model has one.
+    ///
+    /// Fails:   never.
+    METHOD coefficients() RETURNS AdvancedMath::Vector
+    /// The training-set residuals y − ŷ, one per training row.
+    ///
+    /// Fails:   never.
+    METHOD residuals() RETURNS AdvancedMath::Vector
+}
+
+/// Model — an UNFITTED estimator: hyperparameters chosen, no data seen yet.
+/// `fit` consumes training data and yields a `Fitted`. This is the seam that lets
+/// code accept "a model" without naming the estimator — model comparison, a
+/// cross-validation loop, a grid search — none of which can be written against
+/// the `Models.*` namespace calls, because those name a concrete estimator at the
+/// call site. The hyperparameters ride on the object (scikit-learn's shape), so
+/// `fit(X, y)` is uniform across every estimator.
+INTERFACE Model {
+    /// Fits the estimator, with the hyperparameters it was created with, to x and y.
+    ///
+    /// Expects: x->rows() == y->length().
+    /// Returns: the trained model, or a STATUS.
+    /// Fails:   STATUS FAILURE when the data cannot be fit — mismatched lengths, an invalid
+    ///          hyperparameter, or a numeric failure (see each estimator).
+    METHOD fit(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y) RETURNS (Fitted result | STATUS s)
+}
+
+/// Transform — a preprocessing step. `fit` learns any parameters from the
+/// training X (a no-op for stateless transforms); `apply` maps an X to X′ (which
+/// may have a different column count, e.g. CyclicalEncode's sin/cos pair).
+/// EXTENDS Cloneable (narrowing clone() to Transform) so a `Pipeline` can hold an
+/// `Array[Transform]` — the Cloneable-bounded heterogeneous-collection pattern
+/// (Constitution I.K.ix(e)).
+/// `fit` and `apply` return recoverable failures as STATUS, never PANIC. A
+/// singular design, a non-positive input to a log, an apply-before-fit — these are
+/// RESULTS a caller can handle (drop a column, filter rows, report), not grounds
+/// for shutting the program down. PANIC means "something serious was detected and
+/// we must shut down gracefully"; it is not a C++ `throw`.
+INTERFACE Transform EXTENDS Cloneable {
+    /// Learns the transform's parameters from the training x (a no-op when stateless).
+    ///
+    /// Returns: SUCCESS, or a FAILURE the caller can handle.
+    /// Fails:   STATUS FAILURE when x cannot be learned from; by contract never a PANIC
+    ///          (see each implementation for exceptions).
+    MODIFY METHOD fit(REFERENCE AdvancedMath::Matrix x) RETURNS STATUS
+    /// Maps x to X′, which may have a different column count than x.
+    ///
+    /// Returns: the transformed matrix, or a STATUS.
+    /// Fails:   STATUS FAILURE when x cannot be transformed (e.g. apply before fit, a width
+    ///          other than the one fit learned, an input outside the transform's domain);
+    ///          by contract never a PANIC.
+    METHOD apply(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Matrix result | STATUS s)
+    /// Returns a deep copy whose fitted state is independent of this one.
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS Transform
+}

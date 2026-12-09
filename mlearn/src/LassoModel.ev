@@ -1,0 +1,34 @@
+// LassoModel.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// LassoModel.ev — the unfitted `lasso` estimator. See interfaces.ev (INTERFACE Model).
+MODULE mlearn
+
+/// Lasso (elastic net at alpha = 1) by coordinate descent.
+CLASS LassoModel IMPLEMENTS Model {
+    // The L1 penalty λ.
+    PRIVATE float64 lambda
+
+    /// Creates a lasso estimator with penalty lambda.
+    ///
+    /// Expects: lambda >= 0 (checked at fit, not here).
+    INIT(float64 lambda) {
+        .lambda = lambda
+    }
+
+    /// Fits by Models.lasso; the fit always carries an intercept.
+    ///
+    /// Returns: a LinearFit, or a STATUS.
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, or lambda < 0.
+    METHOD fit(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y) RETURNS (Fitted result | STATUS s) {
+        IF Models.lasso(x, y, .lambda) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+}

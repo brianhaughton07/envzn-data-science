@@ -1,0 +1,900 @@
+// Models.ev — the regression fitters. ols solves via AdvancedMath.lstsq (SVD,
+// rank-safe) — NEVER the (XᵀX)⁻¹ normal-equation inverse (build-spec §7.1). ridge
+// IS the deliberate (XᵀX + λI) exception (§7.2). Both add an intercept column by
+// default (the scikit-learn convention the developer expects); pass fitIntercept
+// = FALSE for a through-origin fit.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+NAMESPACE Models {
+    /// Builds the augmented design matrix (n × k) from x, prepending a column of 1s when
+    /// fitIntercept. Shared by ols/ridge (and mirrors LinearFit.predict).
+    ///
+    /// Returns: n × (p + 1) with an intercept, n × p without.
+    /// Cost:    O(n·p).
+    /// Fails:   never.
+    METHOD buildDesign(REFERENCE AdvancedMath::Matrix x, boolean fitIntercept) RETURNS float64[,] {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        int64 k = p
+        IF fitIntercept THEN {
+            k = p + 1
+        }
+        float64[n, k] design
+        int64 i = 0
+        WHILE i < n DO {
+            int32 col = 0
+            IF fitIntercept THEN {
+                design[i, 0] = 1.0
+                col = 1
+            }
+            int64 j = 0
+            WHILE j < p DO {
+                design[i, col + j] = x->get(i, j)
+                j = j + 1
+            }
+            i = i + 1
+        }
+        RETURN (design)
+    }
+
+    /// Assembles a LinearFit from a solved coefficient column (k × 1) and the design,
+    /// computing the training residuals y − design·beta.
+    ///
+    /// Expects: design is n × k, beta is k × 1, and y has at least n elements.
+    /// Cost:    one matmul, O(n·k).
+    /// Fails:   PANIC LinearAlgebraError when beta's row count differs from design's
+    ///          column count; PANIC IndexOutOfBoundsError when y is shorter than n.
+    METHOD assemble(REFERENCE float64[,] design, REFERENCE float64[,] beta, REFERENCE AdvancedMath::Vector y, boolean fitIntercept) RETURNS LinearFit {
+        int64 n = design->dim(0)
+        float64[,] fitted := AdvancedMath::LinearAlgebra.matmul(design, beta)
+        float64[n, 1] residMat
+        int64 ri = 0
+        WHILE ri < n DO {
+            residMat[ri, 0] = y->get(ri) - fitted[ri, 0]
+            ri = ri + 1
+        }
+        LinearFit fit := CREATE(beta, residMat, design, fitIntercept)
+        RETURN (fit)
+    }
+
+    /// Fits ordinary least squares. Solves via lstsq (SVD) — §7.1: never the inverse.
+    ///
+    /// Returns: the LinearFit, or a STATUS; the minimum-norm solution when the design is
+    ///          rank-deficient, and all-zero coefficients when x has no rows.
+    /// Cost:    one lstsq (two dgelsd calls), plus O(n·k) to build the design.
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, or the SVD does not
+    ///          converge;
+    ///          PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD ols(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, boolean fitIntercept) RETURNS (LinearFit result | STATUS s) {
+        int64 n = x->rows()
+        IF y->length() != n THEN {
+            s = FAILURE("ols: X rows and y length must match")
+            RETURN (s)
+        }
+        float64[,] design := buildDesign(x, fitIntercept)
+        float64[n, 1] yMat
+        int64 i = 0
+        WHILE i < n DO {
+            yMat[i, 0] = y->get(i)
+            i = i + 1
+        }
+        IF AdvancedMath::LinearAlgebra.lstsq(design, yMat) THEN {
+            float64[,] beta := $=
+            result := assemble(design, beta, y, fitIntercept)
+            RETURN (result)
+        }
+        ELSE {
+            s = FAILURE("ols: lstsq did not converge")
+            RETURN (s)
+        }
+    }
+    /// Fits OLS with an intercept (the default).
+    ///
+    /// Fails:   as ols(x, y, TRUE).
+    METHOD ols(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y) RETURNS (LinearFit result | STATUS s) {
+        IF ols(x, y, TRUE) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+
+    /// Fits ridge regression: β = (XᵀX + λI)⁻¹ Xᵀy. §7.2 — the ONE place the
+    /// regularized normal-equation solve is sanctioned (XᵀX + λI is nonsingular for
+    /// λ > 0). The intercept column is NOT penalized.
+    ///
+    /// Returns: the LinearFit, or a STATUS.
+    /// Cost:    O(n·k²) to form XᵀX, plus one k × k solve (dgesv), O(k³).
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, lambda is negative,
+    ///          NaN or infinite, or XᵀX + λI is singular (possible at λ = 0, or through the unpenalized
+    ///          intercept);
+    ///          PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD ridge(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, float64 lambda, boolean fitIntercept) RETURNS (LinearFit result | STATUS s) {
+        int64 n = x->rows()
+        IF y->length() != n THEN {
+            s = FAILURE("ridge: X rows and y length must match")
+            RETURN (s)
+        }
+        // Written so a NaN fails too: every comparison with NaN is false.
+        IF (NOT Math.isFinite(lambda)) OR (lambda < 0.0) THEN {
+            s = FAILURE("ridge: lambda must be finite and non-negative")
+            RETURN (s)
+        }
+        float64[,] design := buildDesign(x, fitIntercept)
+        int64 k = design->dim(1)
+        // XtX (k×k) + λI (skip the intercept row/col when present)
+        float64[,] xt := AdvancedMath::Nd.transpose(design)
+        float64[,] xtx := AdvancedMath::LinearAlgebra.matmul(xt, design)
+        int64 d = 0
+        WHILE d < k DO {
+            boolean penalize = TRUE
+            IF fitIntercept AND (d == 0) THEN {
+                penalize = FALSE
+            }
+            IF penalize THEN {
+                xtx[d, d] = xtx[d, d] + lambda
+            }
+            d = d + 1
+        }
+        // Xty (k×1)
+        float64[n, 1] yMat
+        int64 yi = 0
+        WHILE yi < n DO {
+            yMat[yi, 0] = y->get(yi)
+            yi = yi + 1
+        }
+        float64[,] xty := AdvancedMath::LinearAlgebra.matmul(xt, yMat)
+        IF AdvancedMath::LinearAlgebra.solve(xtx, xty) THEN {
+            float64[,] beta := $=
+            result := assemble(design, beta, y, fitIntercept)
+            RETURN (result)
+        }
+        ELSE {
+            s = FAILURE("ridge: (XtX + lambda I) was singular")
+            RETURN (s)
+        }
+    }
+    /// Fits ridge with an intercept (unpenalized).
+    ///
+    /// Fails:   as ridge(x, y, lambda, TRUE).
+    METHOD ridge(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, float64 lambda) RETURNS (LinearFit result | STATUS s) {
+        IF ridge(x, y, lambda, TRUE) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+
+    /// Fits principal-component regression: y on the first m PCA scores of X. m = p
+    /// recovers OLS; smaller m regularizes by dropping low-variance directions.
+    ///
+    /// Returns: the PCRFit, or a STATUS.
+    /// Cost:    one pca (svdFull, two dgesdd calls) plus one OLS on the n × m scores.
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, m is outside
+    ///          [1, min(n, p)], or an SVD does not converge.
+    METHOD pcr(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, int32 m) RETURNS (PCRFit result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        IF y->length() != n THEN {
+            s = FAILURE("pcr: X rows and y length must match")
+            RETURN (s)
+        }
+        // column means (1×p)
+        float64[1, p] means
+        int64 j = 0
+        WHILE j < p DO {
+            float64 acc = 0.0
+            int64 i = 0
+            WHILE i < n DO {
+                acc = acc + x->get(i, j)
+                i = i + 1
+            }
+            means[0, j] = acc / (n INTO float64)
+            j = j + 1
+        }
+        // pca → scores (n×m), loadings (p×m); regress y on the scores
+        PCAResult pcaRes = EMPTY
+        IF Decomposition.pca(x, m) THEN { pcaRes := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        AdvancedMath::Matrix scoresM := pcaRes->scores()
+        AdvancedMath::Matrix loadingsM := pcaRes->loadings()
+        LinearFit pcFit = EMPTY
+        IF ols(scoresM, y) THEN { pcFit := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        AdvancedMath::Vector pcCoefV := pcFit->coefficients()
+        AdvancedMath::Vector residV := pcFit->residuals()
+        // pack into float64[,] for PCRFit
+        int32 m1 = m + 1
+        float64[m1, 1] pcCoef
+        int32 c = 0
+        WHILE c < m1 DO {
+            pcCoef[c, 0] = pcCoefV->get(c)
+            c = c + 1
+        }
+        float64[p, m] loadingsF
+        int64 lj = 0
+        WHILE lj < p DO {
+            int32 lc = 0
+            WHILE lc < m DO {
+                loadingsF[lj, lc] = loadingsM->get(lj, lc)
+                lc = lc + 1
+            }
+            lj = lj + 1
+        }
+        float64[n, 1] residF
+        int64 ri = 0
+        WHILE ri < n DO {
+            residF[ri, 0] = residV->get(ri)
+            ri = ri + 1
+        }
+        PCRFit fit := CREATE(means, loadingsF, pcCoef, residF)
+        result := fit
+        RETURN (result)
+    }
+
+    /// Fits the elastic net: minimizes (1/2n)‖y−Xβ‖² + λ(α‖β‖₁ + (1−α)/2‖β‖²) by cyclic
+    /// coordinate descent with soft-thresholding, on the column-centered data (the
+    /// intercept is recovered afterward, unpenalized). α=1 is lasso, α=0 is
+    /// ridge-shaped. No closed form — this is the QP the build-spec expects.
+    ///
+    /// Expects: x has at least one row (no rows gives a NaN intercept).
+    /// Returns: the LinearFit, always with an intercept, or a STATUS. Descent has
+    ///          converged when no coefficient moves by 1e-10 in a sweep.
+    /// Cost:    O(n·p) per sweep, at most 1000 sweeps.
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, alpha is outside
+    ///          [0, 1] or NaN, lambda is negative, NaN or infinite, or descent has not
+    ///          converged after 1000 sweeps (nearly collinear columns with a tiny lambda
+    ///          are the usual cause).
+    METHOD elasticNet(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, float64 lambda, float64 alpha) RETURNS (LinearFit result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        IF y->length() != n THEN {
+            s = FAILURE("elasticNet: X rows and y length must match")
+            RETURN (s)
+        }
+        // Written so a NaN fails too: every comparison with NaN is false.
+        IF (NOT Math.isFinite(alpha)) OR (alpha < 0.0) OR (alpha > 1.0) THEN {
+            s = FAILURE("elasticNet: alpha must be in [0, 1]")
+            RETURN (s)
+        }
+        IF (NOT Math.isFinite(lambda)) OR (lambda < 0.0) THEN {
+            s = FAILURE("elasticNet: lambda must be finite and non-negative")
+            RETURN (s)
+        }
+        float64 nf = n INTO float64
+        // column means + y mean
+        float64[] means
+        int64 j0 = 0
+        WHILE j0 < p DO {
+            float64 acc = 0.0
+            int64 i = 0
+            WHILE i < n DO {
+                acc = acc + x->get(i, j0)
+                i = i + 1
+            }
+            means[j0] = acc / nf
+            j0 = j0 + 1
+        }
+        float64 ymean = 0.0
+        int64 yi = 0
+        WHILE yi < n DO {
+            ymean = ymean + y->get(yi)
+            yi = yi + 1
+        }
+        ymean = ymean / nf
+        // centered X, column norms, residual (starts at centered y since β = 0)
+        float64[n, p] xc
+        float64[] normsq
+        int64 j1 = 0
+        WHILE j1 < p DO {
+            float64 ns = 0.0
+            int64 i = 0
+            WHILE i < n DO {
+                float64 c = x->get(i, j1) - means[j1]
+                xc[i, j1] = c
+                ns = ns + (c * c)
+                i = i + 1
+            }
+            normsq[j1] = ns
+            j1 = j1 + 1
+        }
+        float64[] beta
+        int64 jb = 0
+        WHILE jb < p DO {
+            beta[jb] = 0.0
+            jb = jb + 1
+        }
+        float64[] residual
+        int64 ri = 0
+        WHILE ri < n DO {
+            residual[ri] = y->get(ri) - ymean
+            ri = ri + 1
+        }
+        // cyclic coordinate descent
+        int32 iter = 0
+        boolean converged = FALSE
+        WHILE (iter < 1000) AND (NOT converged) DO {
+            float64 maxdelta = 0.0
+            int64 j = 0
+            WHILE j < p DO {
+                float64 dot = 0.0
+                int64 i = 0
+                WHILE i < n DO {
+                    dot = dot + (xc[i, j] * residual[i])
+                    i = i + 1
+                }
+                float64 z = (dot + (beta[j] * normsq[j])) / nf
+                float64 thr = lambda * alpha
+                float64 denom = (normsq[j] / nf) + (lambda * (1.0 - alpha))
+                float64 bnew = 0.0
+                IF z > thr THEN {
+                    bnew = (z - thr) / denom
+                }
+                ELSE IF z < (0.0 - thr) THEN {
+                    bnew = (z + thr) / denom
+                }
+                float64 delta = bnew - beta[j]
+                IF delta != 0.0 THEN {
+                    int64 ii = 0
+                    WHILE ii < n DO {
+                        residual[ii] = residual[ii] - (xc[ii, j] * delta)
+                        ii = ii + 1
+                    }
+                    beta[j] = bnew
+                    float64 ad = delta
+                    IF ad < 0.0 THEN {
+                        ad = 0.0 - ad
+                    }
+                    IF ad > maxdelta THEN {
+                        maxdelta = ad
+                    }
+                }
+                j = j + 1
+            }
+            IF maxdelta < 0.0000000001 THEN {
+                converged = TRUE
+            }
+            iter = iter + 1
+        }
+        // The last iterate of an unconverged descent is not the minimizer; returning it
+        // would be a silently wrong answer.
+        IF NOT converged THEN {
+            s = FAILURE("elasticNet: coordinate descent did not converge in 1000 sweeps")
+            RETURN (s)
+        }
+        // recover intercept and assemble
+        float64 intercept = ymean
+        int64 jc = 0
+        WHILE jc < p DO {
+            intercept = intercept - (means[jc] * beta[jc])
+            jc = jc + 1
+        }
+        int64 p1 = p + 1
+        float64[p1, 1] betaCol
+        betaCol[0, 0] = intercept
+        int64 jd = 0
+        WHILE jd < p DO {
+            betaCol[jd + 1, 0] = beta[jd]
+            jd = jd + 1
+        }
+        float64[,] design := buildDesign(x, TRUE)
+        result := assemble(design, betaCol, y, TRUE)
+        RETURN (result)
+    }
+
+    /// Fits lasso (L1) regression — elastic net with α = 1.
+    ///
+    /// Fails:   as elasticNet(x, y, lambda, 1.0).
+    METHOD lasso(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, float64 lambda) RETURNS (LinearFit result | STATUS s) {
+        IF elasticNet(x, y, lambda, 1.0) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+
+    /// Fits k-nearest-neighbours regression: predict = the mean y of the k nearest
+    /// training rows (Euclidean). Non-parametric — the fit stores a copy of x and y.
+    ///
+    /// Returns: the KnnFit, or a STATUS.
+    /// Cost:    O(n·p) to check and copy the training data.
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, k is outside [1, n],
+    ///          or any value of x or y is NaN or infinite.
+    METHOD knn(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, int32 k) RETURNS (KnnFit result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        IF y->length() != n THEN {
+            s = FAILURE("knn: X rows and y length must match")
+            RETURN (s)
+        }
+        IF (k < 1) OR (k > n) THEN {
+            s = FAILURE("knn: k must be in [1, n]")
+            RETURN (s)
+        }
+        float64[n, p] tx
+        int64 i = 0
+        WHILE i < n DO {
+            int64 j = 0
+            WHILE j < p DO {
+                float64 v = x->get(i, j)
+                // A NaN distance is never "nearest", so one bad value would silently
+                // drop its row from every neighbourhood.
+                IF NOT Math.isFinite(v) THEN {
+                    s = FAILURE("knn: X must be finite (no NaN or infinity)")
+                    RETURN (s)
+                }
+                tx[i, j] = v
+                j = j + 1
+            }
+            i = i + 1
+        }
+        float64[n, 1] ty
+        int64 yi = 0
+        WHILE yi < n DO {
+            float64 yv = y->get(yi)
+            IF NOT Math.isFinite(yv) THEN {
+                s = FAILURE("knn: y must be finite (no NaN or infinity)")
+                RETURN (s)
+            }
+            ty[yi, 0] = yv
+            yi = yi + 1
+        }
+        KnnFit fit := CREATE(tx, ty, k)
+        result := fit
+        RETURN (result)
+    }
+
+    /// Builds a Matrix of the columns flagged in `chosen` (in index order), plus column
+    /// `extra` appended when extra ≥ 0. Used by stepwise's trial fits.
+    ///
+    /// Expects: chosen has one flag per column of x (> 0.5 means chosen); extra < p.
+    /// Cost:    O(n·p).
+    /// Fails:   PANIC IndexOutOfBoundsError when chosen is shorter than p or extra >= p.
+    METHOD subMatrix(REFERENCE AdvancedMath::Matrix x, REFERENCE float64[] chosen, int64 extra) RETURNS AdvancedMath::Matrix {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        int32 count = 0
+        int64 j0 = 0
+        WHILE j0 < p DO {
+            IF chosen[j0] > 0.5 THEN {
+                count = count + 1
+            }
+            j0 = j0 + 1
+        }
+        IF extra >= 0 THEN {
+            count = count + 1
+        }
+        AdvancedMath::Matrix out := CREATE(n, count)
+        int64 i = 0
+        WHILE i < n DO {
+            int32 oc = 0
+            int64 j = 0
+            WHILE j < p DO {
+                IF chosen[j] > 0.5 THEN {
+                    out->set(i, oc, x->get(i, j))
+                    oc = oc + 1
+                }
+                j = j + 1
+            }
+            IF extra >= 0 THEN {
+                out->set(i, oc, x->get(i, extra))
+            }
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// Returns the RSS of the OLS fit (with intercept) on the chosen columns, plus extra.
+    ///
+    /// Expects: as subMatrix.
+    /// Cost:    one OLS fit.
+    /// Fails:   STATUS FAILURE when that OLS fit fails; PANIC IndexOutOfBoundsError as
+    ///          subMatrix.
+    METHOD subsetRSS(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, REFERENCE float64[] chosen, int64 extra) RETURNS (float64 result | STATUS s) {
+        AdvancedMath::Matrix sub := subMatrix(x, chosen, extra)
+        LinearFit fit = EMPTY
+        IF ols(sub, y) THEN { fit := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        AdvancedMath::Vector resid := fit->residuals()
+        float64 rss = 0.0
+        int64 n = resid->length()
+        int64 i = 0
+        WHILE i < n DO {
+            float64 e = resid->get(i)
+            rss = rss + (e * e)
+            i = i + 1
+        }
+        result := rss
+        RETURN (result)
+    }
+
+    /// Builds a StepwiseFit by refitting OLS on the columns flagged in `chosen`.
+    /// Shared by forward and backward — both end with a least-squares refit on the
+    /// surviving subset. (forward_stagewise does NOT: its coefficients are the
+    /// shrunken step totals, so it assembles its own.)
+    ///
+    /// Expects: numChosen equals the number of flags set in chosen.
+    /// Cost:    one OLS fit.
+    /// Fails:   STATUS FAILURE when the OLS refit fails; PANIC IndexOutOfBoundsError when
+    ///          numChosen is less than the flags set.
+    METHOD assembleFromMask(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, REFERENCE float64[] chosen, int64 numChosen) RETURNS (StepwiseFit result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        AdvancedMath::Matrix sub := subMatrix(x, chosen, 0 - 1)
+        LinearFit fit = EMPTY
+        IF ols(sub, y) THEN { fit := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        AdvancedMath::Vector coefV := fit->coefficients()
+        AdvancedMath::Vector residV := fit->residuals()
+        float64[1, numChosen] sel
+        int32 sc = 0
+        int64 jj = 0
+        WHILE jj < p DO {
+            IF chosen[jj] > 0.5 THEN {
+                sel[0, sc] = jj INTO float64
+                sc = sc + 1
+            }
+            jj = jj + 1
+        }
+        int64 ck = coefV->length()
+        float64[ck, 1] coeffData
+        int64 ci = 0
+        WHILE ci < ck DO {
+            coeffData[ci, 0] = coefV->get(ci)
+            ci = ci + 1
+        }
+        float64[n, 1] residData
+        int64 ri = 0
+        WHILE ri < n DO {
+            residData[ri, 0] = residV->get(ri)
+            ri = ri + 1
+        }
+        StepwiseFit sf := CREATE(sel, coeffData, residData, p)
+        result := sf
+        RETURN (result)
+    }
+
+    /// Fits forward stagewise: from beta = 0, repeatedly takes an EPS-sized step toward
+    /// the column most correlated with the CURRENT residual. There is no least-squares
+    /// refit, which is exactly what separates it from forward selection — the
+    /// coefficients are the accumulated step totals and come out SHRUNKEN toward zero. A
+    /// column uncorrelated with the residual (e.g. a constant or zero column) is never
+    /// stepped and so never selected.
+    ///
+    /// EPS and the step cap are internal constants: `stepwise(X, y, kind)` has no room to
+    /// express them. Stepping halts once the best absolute correlation falls to `tol`,
+    /// which is what keeps the path from oscillating around the least-squares solution
+    /// instead of settling at it.
+    ///
+    /// Expects: y has at least x->rows() elements (stepwise checks this).
+    /// Returns: the StepwiseFit over the columns whose total exceeds tol, or a STATUS.
+    /// Cost:    O(n·p) per step, at most 200 000 steps.
+    /// Fails:   STATUS FAILURE when no column is ever stepped (none correlates with y), or
+    ///          when 200 000 steps pass without the best correlation falling to tol (the
+    ///          path is oscillating around a least-squares slope that is not a multiple
+    ///          of EPS).
+    METHOD stagewiseFit(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y) RETURNS (StepwiseFit result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        float64 eps = 0.01
+        int32 maxSteps = 200000
+        float64 tol = 0.000000001
+        float64[1, p] xmean
+        int64 j0 = 0
+        WHILE j0 < p DO {
+            float64 acc = 0.0
+            int64 i0 = 0
+            WHILE i0 < n DO {
+                acc = acc + x->get(i0, j0)
+                i0 = i0 + 1
+            }
+            xmean[0, j0] = acc / (n INTO float64)
+            j0 = j0 + 1
+        }
+        float64 ymean = 0.0
+        int64 yi = 0
+        WHILE yi < n DO {
+            ymean = ymean + y->get(yi)
+            yi = yi + 1
+        }
+        ymean = ymean / (n INTO float64)
+        float64[] resid
+        int64 ri0 = 0
+        WHILE ri0 < n DO {
+            resid[ri0] = y->get(ri0) - ymean
+            ri0 = ri0 + 1
+        }
+        float64[] beta
+        int64 bj = 0
+        WHILE bj < p DO {
+            beta[bj] = 0.0
+            bj = bj + 1
+        }
+        int32 step = 0
+        boolean stepping = TRUE
+        WHILE stepping AND (step < maxSteps) DO {
+            int64 bestJ = 0 - 1
+            float64 bestAbs = 0.0
+            float64 bestCorr = 0.0
+            int64 j = 0
+            WHILE j < p DO {
+                float64 corr = 0.0
+                int64 i = 0
+                WHILE i < n DO {
+                    corr = corr + ((x->get(i, j) - xmean[0, j]) * resid[i])
+                    i = i + 1
+                }
+                float64 a = corr
+                IF a < 0.0 THEN {
+                    a = 0.0 - a
+                }
+                IF a > bestAbs THEN {
+                    bestAbs = a
+                    bestJ = j
+                    bestCorr = corr
+                }
+                j = j + 1
+            }
+            IF (bestJ < 0) OR (bestAbs <= tol) THEN {
+                stepping = FALSE
+            }
+            ELSE {
+                float64 dir = 1.0
+                IF bestCorr < 0.0 THEN {
+                    dir = 0.0 - 1.0
+                }
+                float64 delta = eps * dir
+                beta[bestJ] = beta[bestJ] + delta
+                int64 ui = 0
+                WHILE ui < n DO {
+                    resid[ui] = resid[ui] - (delta * (x->get(ui, bestJ) - xmean[0, bestJ]))
+                    ui = ui + 1
+                }
+                step = step + 1
+            }
+        }
+        // Still stepping at the cap means the stopping rule never fired; the step totals
+        // are wherever the oscillation happened to be, not a settled path.
+        IF stepping THEN {
+            s = FAILURE("stepwise: forward_stagewise did not converge in 200000 steps")
+            RETURN (s)
+        }
+        int32 numSel = 0
+        int64 cj = 0
+        WHILE cj < p DO {
+            float64 b = beta[cj]
+            IF b < 0.0 THEN {
+                b = 0.0 - b
+            }
+            IF b > tol THEN {
+                numSel = numSel + 1
+            }
+            cj = cj + 1
+        }
+        IF numSel == 0 THEN {
+            s = FAILURE("stepwise: forward_stagewise took no step — no column correlates with y")
+            RETURN (s)
+        }
+        float64[1, numSel] sel
+        int32 k1 = numSel + 1
+        float64[k1, 1] coeffData
+        float64 intercept = ymean
+        int32 sc = 0
+        int64 sj = 0
+        WHILE sj < p DO {
+            float64 b2 = beta[sj]
+            float64 ab = b2
+            IF ab < 0.0 THEN {
+                ab = 0.0 - ab
+            }
+            IF ab > tol THEN {
+                sel[0, sc] = sj INTO float64
+                coeffData[sc + 1, 0] = b2
+                intercept = intercept - (b2 * xmean[0, sj])
+                sc = sc + 1
+            }
+            sj = sj + 1
+        }
+        coeffData[0, 0] = intercept
+        // resid is already y - (intercept + sum beta_j x_ij), since the intercept
+        // is defined as ymean - sum beta_j * xmean_j.
+        float64[n, 1] residData
+        int64 rr = 0
+        WHILE rr < n DO {
+            residData[rr, 0] = resid[rr]
+            rr = rr + 1
+        }
+        StepwiseFit sf := CREATE(sel, coeffData, residData, p)
+        result := sf
+        RETURN (result)
+    }
+
+    /// Fits stepwise feature selection. `kind` is one of:
+    ///   "forward"           greedily ADD the column that most reduces RSS, until
+    ///                       none improves it beyond tolerance.
+    ///   "backward"          start from ALL columns and greedily DROP the column
+    ///                       whose removal raises RSS the least, while that rise
+    ///                       stays within tolerance. Never drops the last column.
+    ///                       Note the asymmetry: removing a column can never LOWER
+    ///                       RSS, so backward cannot reuse forward's "stop when
+    ///                       nothing improves" rule — it stops when the cheapest
+    ///                       removal finally costs more than the tolerance.
+    ///   "forward_stagewise" incremental, NOT a least-squares refit: from beta = 0,
+    ///                       repeatedly take an EPS-sized step toward the column
+    ///                       most correlated with the current residual. Coefficients
+    ///                       come out SHRUNKEN toward zero relative to OLS.
+    /// Anything else is a recoverable FAILURE, never a silent forward-selection.
+    ///
+    /// Returns: the StepwiseFit (forward/backward refit OLS on the surviving columns), or
+    ///          a STATUS.
+    /// Cost:    O(p²) OLS fits for forward and backward; see stagewiseFit for
+    ///          forward_stagewise.
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, kind is not one of
+    ///          the three, forward finds no column that improves on the intercept-only
+    ///          model, forward_stagewise never steps or does not converge, or a trial OLS
+    ///          fit fails.
+    METHOD stepwise(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y, REFERENCE String kind) RETURNS (StepwiseFit result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        IF y->length() != n THEN {
+            s = FAILURE("stepwise: X rows and y length must match")
+            RETURN (s)
+        }
+        boolean isForward = kind->equals("forward")
+        boolean isBackward = kind->equals("backward")
+        boolean isStagewise = kind->equals("forward_stagewise")
+        IF NOT (isForward OR isBackward OR isStagewise) THEN {
+            s = FAILURE("stepwise: kind must be \"forward\", \"backward\", or \"forward_stagewise\"")
+            RETURN (s)
+        }
+
+        IF isStagewise THEN {
+            IF stagewiseFit(x, y) THEN { result := $= }
+            ELSE {
+                s = FAILURE($!)
+                RETURN (s)
+            }
+            RETURN (result)
+        }
+
+        float64[] chosen
+        int64 cz = 0
+        WHILE cz < p DO {
+            chosen[cz] = 0.0
+            cz = cz + 1
+        }
+        int64 numChosen = 0
+
+        IF isBackward THEN {
+            // Start from the full model.
+            int64 bz = 0
+            WHILE bz < p DO {
+                chosen[bz] = 1.0
+                bz = bz + 1
+            }
+            numChosen = p
+            float64 currentRSS = 0.0
+            IF subsetRSS(x, y, chosen, 0 - 1) THEN { currentRSS = $= }
+            ELSE {
+                s = FAILURE($!)
+                RETURN (s)
+            }
+            boolean shrinking = TRUE
+            WHILE shrinking AND (numChosen > 1) DO {
+                int64 bestDrop = 0 - 1
+                float64 bestRSS = 0.0
+                boolean haveBest = FALSE
+                int64 d = 0
+                WHILE d < p DO {
+                    IF chosen[d] > 0.5 THEN {
+                        chosen[d] = 0.0
+                        float64 trialRSS = 0.0
+                        IF subsetRSS(x, y, chosen, 0 - 1) THEN { trialRSS = $= }
+                        ELSE {
+                            s = FAILURE($!)
+                            RETURN (s)
+                        }
+                        chosen[d] = 1.0
+                        IF NOT haveBest THEN {
+                            bestRSS = trialRSS
+                            bestDrop = d
+                            haveBest = TRUE
+                        }
+                        ELSE {
+                            IF trialRSS < bestRSS THEN {
+                                bestRSS = trialRSS
+                                bestDrop = d
+                            }
+                        }
+                    }
+                    d = d + 1
+                }
+                // Drop only while the cheapest removal costs essentially nothing.
+                IF haveBest AND (bestRSS <= (currentRSS + 0.000000001)) THEN {
+                    chosen[bestDrop] = 0.0
+                    numChosen = numChosen - 1
+                    currentRSS = bestRSS
+                }
+                ELSE {
+                    shrinking = FALSE
+                }
+            }
+        }
+        ELSE {
+            // forward
+            float64 ymean = 0.0
+            int64 yi = 0
+            WHILE yi < n DO {
+                ymean = ymean + y->get(yi)
+                yi = yi + 1
+            }
+            ymean = ymean / (n INTO float64)
+            float64 currentRSS = 0.0
+            int64 ti = 0
+            WHILE ti < n DO {
+                float64 dv = y->get(ti) - ymean
+                currentRSS = currentRSS + (dv * dv)
+                ti = ti + 1
+            }
+            boolean improving = TRUE
+            WHILE improving AND (numChosen < p) DO {
+                int64 bestF = 0 - 1
+                float64 bestRSS = currentRSS
+                int64 f = 0
+                WHILE f < p DO {
+                    IF chosen[f] < 0.5 THEN {
+                        float64 trialRSS = 0.0
+                        IF subsetRSS(x, y, chosen, f) THEN { trialRSS = $= }
+                        ELSE {
+                            s = FAILURE($!)
+                            RETURN (s)
+                        }
+                        IF trialRSS < (bestRSS - 0.000000001) THEN {
+                            bestRSS = trialRSS
+                            bestF = f
+                        }
+                    }
+                    f = f + 1
+                }
+                IF bestF < 0 THEN {
+                    improving = FALSE
+                }
+                ELSE {
+                    chosen[bestF] = 1.0
+                    numChosen = numChosen + 1
+                    currentRSS = bestRSS
+                }
+            }
+            IF numChosen == 0 THEN {
+                s = FAILURE("stepwise: no feature improved on the intercept-only model")
+                RETURN (s)
+            }
+        }
+
+        IF assembleFromMask(x, y, chosen, numChosen) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+}

@@ -1,0 +1,38 @@
+// OlsModel.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// OlsModel.ev — the unfitted `ols` estimator. See interfaces.ev (INTERFACE Model).
+MODULE mlearn
+
+/// Ordinary least squares (§7.1 — solved via lstsq, never the inverse). Fits an intercept unless told otherwise.
+CLASS OlsModel IMPLEMENTS Model {
+    // Whether fit prepends an intercept column.
+    PRIVATE boolean fitIntercept
+
+    /// Creates an OLS estimator that fits an intercept.
+    INIT() {
+        .fitIntercept = TRUE
+    }
+
+    /// Creates an OLS estimator; fitIntercept = FALSE fits through the origin.
+    INIT(boolean fitIntercept) {
+        .fitIntercept = fitIntercept
+    }
+
+    /// Fits by Models.ols.
+    ///
+    /// Returns: a LinearFit, or a STATUS.
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, or the SVD does not
+    ///          converge.
+    METHOD fit(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y) RETURNS (Fitted result | STATUS s) {
+        IF Models.ols(x, y, .fitIntercept) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "mlearntest",
+  "version": "1.0.0",
+  "target": "executable",
+  "entrypoint": "mlearntest::Main::start",
+  "dependencies": [
+    { "name": "mlearn", "path": "../" },
+    { "name": "stats", "path": "../../stats" },
+    { "name": "AdvancedMath", "path": "../../AdvancedMath" },
+    { "name": "evTest", "path": "../../evTest" }
+  ]
+}

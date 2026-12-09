@@ -1,0 +1,119 @@
+// Standardize.ev — the z-score transform: (x − μ) / σ per column, with μ/σ learned
+// (sample σ, ddof=1) from the training X in fit. A constant column (σ = 0) is
+// scaled by 1.0 instead, so it maps to x − μ (scikit-learn's convention).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+CLASS Standardize IMPLEMENTS Transform {
+    // The per-column means μ (1 × p); a 1 × 1 placeholder until fit.
+    PRIVATE float64[,] means
+    // The per-column divisor (1 × p): the sample standard deviation σ, or 1.0 where σ is 0;
+    // a 1 × 1 placeholder until fit.
+    PRIVATE float64[,] stds
+    // Whether fit has run.
+    PRIVATE boolean fitted
+
+    /// Creates an unfitted transform.
+    INIT() {
+        float64[1, 1] placeholder
+        .means := placeholder
+        .stds := placeholder
+        .fitted = FALSE
+    }
+
+    /// State-copy constructor (used by clone).
+    INIT(REFERENCE float64[,] m, REFERENCE float64[,] s, boolean f) {
+        .means := DUPLICATE m
+        .stds := DUPLICATE s
+        .fitted = f
+    }
+
+    /// Learns each column's mean and sample standard deviation (ddof = 1). A column
+    /// whose σ is 0 (constant) stores a divisor of 1.0, so apply maps it to x − μ.
+    ///
+    /// Returns: SUCCESS, or a FAILURE.
+    /// Cost:    O(n·p).
+    /// Fails:   STATUS FAILURE when x has fewer than 2 rows (ddof = 1 needs two).
+    MODIFY METHOD fit(REFERENCE AdvancedMath::Matrix x) RETURNS STATUS {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        IF n < 2 THEN {
+            RETURN (FAILURE("Standardize: fit needs at least 2 rows"))
+        }
+        float64[1, p] mn
+        float64[1, p] sd
+        int64 j = 0
+        WHILE j < p DO {
+            float64 acc = 0.0
+            int64 i = 0
+            WHILE i < n DO {
+                acc = acc + x->get(i, j)
+                i = i + 1
+            }
+            float64 mean = acc / (n INTO float64)
+            mn[0, j] = mean
+            float64 var = 0.0
+            int64 kk = 0
+            WHILE kk < n DO {
+                float64 dm = x->get(kk, j) - mean
+                var = var + (dm * dm)
+                kk = kk + 1
+            }
+            float64 sigma = AdvancedMath::LinearAlgebra.squareRoot(var / ((n - 1) INTO float64))
+            // A constant column has nothing to scale; dividing by 0 would turn every
+            // value into NaN, so it keeps its unit scale and centers to 0.
+            IF sigma == 0.0 THEN {
+                sigma = 1.0
+            }
+            sd[0, j] = sigma
+            j = j + 1
+        }
+        .means := mn
+        .stds := sd
+        .fitted = TRUE
+        RETURN (SUCCESS)
+    }
+
+    /// Maps each element to (x − μ) / σ with its column's learned μ and σ; a column whose
+    /// training σ was 0 maps to x − μ.
+    ///
+    /// Expects: x has the columns fit saw.
+    /// Returns: the n × p standardized matrix, or a STATUS.
+    /// Cost:    O(n·p).
+    /// Fails:   STATUS FAILURE when called before fit, or when x->columns() differs from
+    ///          the width fit saw.
+    METHOD apply(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Matrix result | STATUS s) {
+        IF NOT .fitted THEN {
+            s = FAILURE("Standardize: apply called before fit")
+                    RETURN (s)
+        }
+        int64 n = x->rows()
+        int64 p = x->columns()
+        int64 fittedWidth = .means->dim(1)
+        IF p != fittedWidth THEN {
+            s = FAILURE(("Standardize.apply: x has $1 columns, fit saw $2")->format(p, fittedWidth))
+            RETURN (s)
+        }
+        result := CREATE(n, p)
+        int64 i = 0
+        WHILE i < n DO {
+            int64 j = 0
+            WHILE j < p DO {
+                result->set(i, j, (x->get(i, j) - .means[0, j]) / .stds[0, j])
+                j = j + 1
+            }
+            i = i + 1
+        }
+        RETURN (result)
+    }
+
+    /// Deep copy (for Pipeline's Array[Transform]).
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS Standardize {
+        RETURN (CREATE(.means, .stds, .fitted))
+    }
+}

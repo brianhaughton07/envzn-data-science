@@ -1,0 +1,11 @@
+{
+  "name": "advancedmathtest",
+  "version": "1.0.0",
+  "target": "executable",
+  "entrypoint": "advancedmathtest::Main::start",
+  "allows-foreign": true,
+  "dependencies": [
+    { "name": "AdvancedMath", "path": "../" },
+    { "name": "evTest", "path": "../../evTest" }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "name": "stats",
+  "version": "0.1.0+11",
+  "target": "shared_library",
+  "dependencies": [
+    { "name": "AdvancedMath", "path": "../AdvancedMath" }
+  ]
+}

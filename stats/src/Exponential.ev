@@ -1,0 +1,93 @@
+// Exponential.ev — the exponential distribution with rate λ (mean 1/λ).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS Exponential IMPLEMENTS Distribution {
+    // The rate λ, > 0.
+    PRIVATE float64 rate
+
+    /// Creates Exp(λ).
+    ///
+    /// Fails:   PANIC MathError when lambda is NaN, infinite, or <= 0.
+    INIT(float64 lambda) {
+        IF (NOT Math.isFinite(lambda)) OR (lambda <= 0.0) THEN {
+            PANIC MathError("Exponential: rate must be finite and positive")
+        }
+        .rate = lambda
+    }
+
+    /// The Exponential density λ·e^(−λx) for x ≥ 0, 0 below.
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        IF x < 0.0 THEN {
+            RETURN (0.0)
+        }
+        RETURN (.rate * AdvancedMath::SpecialFunctions.exponential((0.0 - .rate) * x))
+    }
+    /// The Exponential CDF 1 − e^(−λx) for x ≥ 0, 0 below.
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        IF x < 0.0 THEN {
+            RETURN (0.0)
+        }
+        RETURN (1.0 - AdvancedMath::SpecialFunctions.exponential((0.0 - .rate) * x))
+    }
+    /// The Exponential quantile −ln(1 − p)/λ.
+    ///
+    /// Fails:   PANIC MathError when p is NaN or outside [0, 1).
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p < 0.0) OR (p >= 1.0) THEN {
+            PANIC MathError("Exponential.quantile: p must be in [0, 1)")
+        }
+        RETURN ((0.0 - AdvancedMath::SpecialFunctions.naturalLog(1.0 - p)) / .rate)
+    }
+    /// The mean 1/λ.
+    ///
+    /// Fails:   never.
+    METHOD mean() RETURNS float64 {
+        RETURN (1.0 / .rate)
+    }
+    /// The variance 1/λ².
+    ///
+    /// Fails:   never.
+    METHOD variance() RETURNS float64 {
+        RETURN (1.0 / (.rate * .rate))
+    }
+    /// Draws n variates by inversion, −ln(U)/λ with U = 1 − uniform() in (0, 1].
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector out := CREATE(n)
+        int32 i = 0
+        WHILE i < n DO {
+            float64 u = 1.0 - r->uniform()
+            out->set(i, (0.0 - AdvancedMath::SpecialFunctions.naturalLog(u)) / .rate)
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

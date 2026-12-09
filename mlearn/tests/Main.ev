@@ -1,0 +1,1236 @@
+// mlearntest / Main.ev — mlearn module regression (evTest). Expected: `mlearntest ok`
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearntest
+
+CLASS Main IMPLEMENTS TaskStarter {
+
+    METHOD start() RETURNS STATUS {
+        evTest::TestRunner r := CREATE()
+
+        // Golden fixture: x=[1,2,3,4], y=[1,3,2,5]. Forward y~x and reverse x~y
+        // slopes multiply to r² (0.6914). Through mlearn.ols with auto-intercept.
+        r->beginSection("ols — forward/reverse regression (β = cos², §7.1 via lstsq)")
+        AdvancedMath::Matrix xFwd := CREATE(4, 1)
+        xFwd->set(0, 0, 1.0)
+        xFwd->set(1, 0, 2.0)
+        xFwd->set(2, 0, 3.0)
+        xFwd->set(3, 0, 4.0)
+        AdvancedMath::Vector yFwd := CREATE(4)
+        yFwd->set(0, 1.0)
+        yFwd->set(1, 3.0)
+        yFwd->set(2, 2.0)
+        yFwd->set(3, 5.0)
+        mlearn::LinearFit ffit = EMPTY
+        IF mlearn::Models.ols(xFwd, yFwd) THEN { ffit := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.ols succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.ols failed"))
+        }
+        r->expectInt("forward coeffs length (intercept+slope)", ffit->coefficients()->length(), 2)
+        r->expectFloat("forward intercept ~0", ffit->coefficients()->get(0), 0.0, 1e-7)
+        r->expectFloat("forward slope 1.1", ffit->coefficients()->get(1), 1.1, 1e-7)
+
+        // reverse: X = y-column, response = x
+        AdvancedMath::Matrix xRev := CREATE(4, 1)
+        xRev->set(0, 0, 1.0)
+        xRev->set(1, 0, 3.0)
+        xRev->set(2, 0, 2.0)
+        xRev->set(3, 0, 5.0)
+        AdvancedMath::Vector yRev := CREATE(4)
+        yRev->set(0, 1.0)
+        yRev->set(1, 2.0)
+        yRev->set(2, 3.0)
+        yRev->set(3, 4.0)
+        mlearn::LinearFit rfit = EMPTY
+        IF mlearn::Models.ols(xRev, yRev) THEN { rfit := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.ols succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.ols failed"))
+        }
+        r->expectFloat("reverse slope 0.6286", rfit->coefficients()->get(1), 0.6285714285714286, 1e-7)
+        float64 rsq = ffit->coefficients()->get(1) * rfit->coefficients()->get(1)
+        r->expectFloat("b1_fwd * b1_rev = r^2", rsq, 0.6914285714285714, 1e-7)
+
+        r->beginSection("predict + residuals")
+        AdvancedMath::Vector fpred := CREATE(1)
+        IF ffit->predict(xFwd) THEN { fpred := $= }
+        ELSE {
+            r->expectInt("ffit->predict(xFwd) succeeded", 0, 1)
+            RETURN (FAILURE("ffit->predict(xFwd) failed"))
+        }
+        r->expectFloat("predict[0]=1.1", fpred->get(0), 1.1, 1e-7)
+        r->expectFloat("predict[3]=4.4", fpred->get(3), 4.4, 1e-7)
+        r->expectFloat("residuals sum ~0", ffit->residuals()->sum(), 0.0, 1e-7)
+
+        r->beginSection("ridge (§7.2 — (XtX + lambda I) exception)")
+        mlearn::LinearFit rg0 = EMPTY
+        IF mlearn::Models.ridge(xFwd, yFwd, 0.0) THEN { rg0 := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.ridge succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.ridge failed"))
+        }
+        r->expectFloat("ridge(lambda=0) slope = ols 1.1", rg0->coefficients()->get(1), 1.1, 1e-6)
+        mlearn::LinearFit rg1 = EMPTY
+        IF mlearn::Models.ridge(xFwd, yFwd, 1.0) THEN { rg1 := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.ridge succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.ridge failed"))
+        }
+        r->expectFloat("ridge(lambda=1) slope shrinks to 22/24", rg1->coefficients()->get(1), 0.9166666666666666, 1e-7)
+        r->expectBool("ridge slope stays positive", rg1->coefficients()->get(1) > 0.0, TRUE)
+
+        r->beginSection("diagnostics — std errors (conventional + robust §7.4) + z-scores")
+        AdvancedMath::Vector se = EMPTY
+        IF mlearn::Diagnostics.coefStdErrors(ffit) THEN { se := $= }
+        ELSE {
+            r->expectInt("mlearn::Diagnostics.coefStdErrors succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Diagnostics.coefStdErrors failed"))
+        }
+        r->expectFloat("conventional se intercept sqrt(2.025)", se->get(0), 1.4230249470757707, 1e-7)
+        r->expectFloat("conventional se slope sqrt(0.27)", se->get(1), 0.5196152422706632, 1e-7)
+        AdvancedMath::Vector zsc = EMPTY
+        IF mlearn::Diagnostics.coefZScores(ffit) THEN { zsc := $= }
+        ELSE {
+            r->expectInt("mlearn::Diagnostics.coefZScores succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Diagnostics.coefZScores failed"))
+        }
+        // t-stat ≈ β/se through lstsq→matmul→inv; last digits carry accumulated numerics.
+        r->expectFloat("slope t-stat = 1.1/se = 2.117", zsc->get(1), 2.1169330826958524, 0.0001)
+        AdvancedMath::Vector rse = EMPTY
+        IF mlearn::Diagnostics.coefStdErrors(ffit, TRUE) THEN { rse := $= }
+        ELSE {
+            r->expectInt("mlearn::Diagnostics.coefStdErrors succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Diagnostics.coefStdErrors failed"))
+        }
+        r->expectBool("robust se slope > 0", rse->get(1) > 0.0, TRUE)
+        r->expectBool("robust se differs from conventional", rse->get(1) != se->get(1), TRUE)
+
+        r->beginSection("orthogonalize (qr primitive) + pca (svd)")
+        AdvancedMath::Matrix oA := CREATE(3, 2)
+        oA->set(0, 0, 1.0)
+        oA->set(1, 0, 1.0)
+        oA->set(2, 0, 1.0)
+        oA->set(0, 1, 1.0)
+        oA->set(1, 1, 2.0)
+        oA->set(2, 1, 3.0)
+        AdvancedMath::Matrix qm, AdvancedMath::Matrix rm := mlearn::Decomposition.orthogonalize(oA)
+        r->expectInt("Q rows", qm->rows(), 3)
+        r->expectInt("Q cols", qm->columns(), 2)
+        AdvancedMath::Matrix qtq := qm->transpose() * qm
+        r->expectFloat("QtQ[0,0]=1", qtq->get(0, 0), 1.0, 1e-7)
+        r->expectFloat("QtQ[1,1]=1", qtq->get(1, 1), 1.0, 1e-7)
+        r->expectFloat("QtQ[0,1]=0", qtq->get(0, 1), 0.0, 1e-7)
+        AdvancedMath::Matrix recon := qm * rm
+        r->expectFloat("QR recon [2,1]=3", recon->get(2, 1), 3.0, 1e-7)
+        r->expectFloat("QR recon [0,0]=1", recon->get(0, 0), 1.0, 1e-7)
+
+        // PCA on rank-1 (perfectly correlated) data: PC1 explains everything.
+        AdvancedMath::Matrix pcaX := CREATE(5, 2)
+        pcaX->set(0, 0, 0.0 - 2.0)
+        pcaX->set(0, 1, 0.0 - 2.0)
+        pcaX->set(1, 0, 0.0 - 1.0)
+        pcaX->set(1, 1, 0.0 - 1.0)
+        pcaX->set(2, 0, 0.0)
+        pcaX->set(2, 1, 0.0)
+        pcaX->set(3, 0, 1.0)
+        pcaX->set(3, 1, 1.0)
+        pcaX->set(4, 0, 2.0)
+        pcaX->set(4, 1, 2.0)
+        mlearn::PCAResult pcaRes = EMPTY
+        IF mlearn::Decomposition.pca(pcaX, 2) THEN { pcaRes := $= }
+        ELSE {
+            r->expectInt("mlearn::Decomposition.pca succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Decomposition.pca failed"))
+        }
+        AdvancedMath::Vector expl := pcaRes->explainedVariance()
+        r->expectFloat("PCA explained[0]=1 (rank-1)", expl->get(0), 1.0, 1e-7)
+        r->expectFloat("PCA explained[1]=0", expl->get(1), 0.0, 1e-7)
+        r->expectInt("PCA scores rows=5", pcaRes->scores()->rows(), 5)
+        r->expectInt("PCA loadings rows=2", pcaRes->loadings()->rows(), 2)
+
+        r->beginSection("pcr (PCA -> regress; m=full ~ OLS, m<full regularizes)")
+        AdvancedMath::Matrix pcrX := CREATE(4, 2)
+        pcrX->set(0, 0, 1.0)
+        pcrX->set(0, 1, 2.0)
+        pcrX->set(1, 0, 2.0)
+        pcrX->set(1, 1, 1.0)
+        pcrX->set(2, 0, 3.0)
+        pcrX->set(2, 1, 4.0)
+        pcrX->set(3, 0, 4.0)
+        pcrX->set(3, 1, 3.0)
+        AdvancedMath::Vector pcrY := CREATE(4)
+        pcrY->set(0, 3.0)
+        pcrY->set(1, 4.0)
+        pcrY->set(2, 7.0)
+        pcrY->set(3, 8.0)
+        mlearn::LinearFit olsFit = EMPTY
+        IF mlearn::Models.ols(pcrX, pcrY) THEN { olsFit := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.ols succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.ols failed"))
+        }
+        mlearn::PCRFit pcrFull = EMPTY
+        IF mlearn::Models.pcr(pcrX, pcrY, 2) THEN { pcrFull := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.pcr succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.pcr failed"))
+        }
+        AdvancedMath::Vector opred := CREATE(1)
+        IF olsFit->predict(pcrX) THEN { opred := $= }
+        ELSE {
+            r->expectInt("olsFit->predict(pcrX) succeeded", 0, 1)
+            RETURN (FAILURE("olsFit->predict(pcrX) failed"))
+        }
+        AdvancedMath::Vector ppred := CREATE(1)
+        IF pcrFull->predict(pcrX) THEN { ppred := $= }
+        ELSE {
+            r->expectInt("pcrFull->predict(pcrX) succeeded", 0, 1)
+            RETURN (FAILURE("pcrFull->predict(pcrX) failed"))
+        }
+        r->expectFloat("pcr(m=2) predict = ols [0]", ppred->get(0), opred->get(0), 0.0001)
+        r->expectFloat("pcr(m=2) predict = ols [3]", ppred->get(3), opred->get(3), 0.0001)
+        AdvancedMath::Vector ocoef := olsFit->coefficients()
+        AdvancedMath::Vector pcoef := pcrFull->coefficients()
+        r->expectFloat("pcr(m=2) coef[1] = ols coef[1]", pcoef->get(1), ocoef->get(1), 0.0001)
+        mlearn::PCRFit pcr1 = EMPTY
+        IF mlearn::Models.pcr(pcrX, pcrY, 1) THEN { pcr1 := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.pcr succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.pcr failed"))
+        }
+        AdvancedMath::Vector p1pred := CREATE(1)
+        IF pcr1->predict(pcrX) THEN { p1pred := $= }
+        ELSE {
+            r->expectInt("pcr1->predict(pcrX) succeeded", 0, 1)
+            RETURN (FAILURE("pcr1->predict(pcrX) failed"))
+        }
+        r->expectBool("pcr(m=1) differs from full", p1pred->get(0) != ppred->get(0), TRUE)
+
+        r->beginSection("mlearn.causal (weighted_ols, ovb) + vif")
+        AdvancedMath::Vector ones := CREATE(4)
+        ones->set(0, 1.0)
+        ones->set(1, 1.0)
+        ones->set(2, 1.0)
+        ones->set(3, 1.0)
+        mlearn::LinearFit wfit = EMPTY
+        IF mlearn::Causal.weightedOls(xFwd, yFwd, ones) THEN { wfit := $= }
+        ELSE {
+            r->expectInt("mlearn::Causal.weightedOls succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Causal.weightedOls failed"))
+        }
+        r->expectFloat("weightedOls(uniform) slope = ols 1.1", wfit->coefficients()->get(1), 1.1, 1e-6)
+        AdvancedMath::Vector wts := CREATE(4)
+        wts->set(0, 1.0)
+        wts->set(1, 3.0)
+        wts->set(2, 1.0)
+        wts->set(3, 5.0)
+        mlearn::LinearFit wfit2 = EMPTY
+        IF mlearn::Causal.weightedOls(xFwd, yFwd, wts) THEN { wfit2 := $= }
+        ELSE {
+            r->expectInt("mlearn::Causal.weightedOls succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Causal.weightedOls failed"))
+        }
+        r->expectBool("weightedOls(non-uniform) differs from ols", wfit2->coefficients()->get(1) != 1.1, TRUE)
+        float64 bias = mlearn::Causal.ovb(ffit, rg1, 1)
+        r->expectFloat("ovb(ffit, rg1, slope) = 1.1 - 22/24", bias, 0.18333333333333335, 1e-7)
+        AdvancedMath::Matrix vifX := CREATE(4, 2)
+        vifX->set(0, 0, 1.0)
+        vifX->set(0, 1, 1.0)
+        vifX->set(1, 0, 2.0)
+        vifX->set(1, 1, 1.0)
+        vifX->set(2, 0, 3.0)
+        vifX->set(2, 1, 2.0)
+        vifX->set(3, 0, 4.0)
+        vifX->set(3, 1, 2.0)
+        AdvancedMath::Vector vifV = EMPTY
+        IF mlearn::Diagnostics.vif(vifX) THEN { vifV := $= }
+        ELSE {
+            r->expectInt("mlearn::Diagnostics.vif succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Diagnostics.vif failed"))
+        }
+        r->expectFloat("vif[0]=5 (R^2=0.8)", vifV->get(0), 5.0, 1e-7)
+        r->expectFloat("vif[1]=5", vifV->get(1), 5.0, 1e-7)
+
+        r->beginSection("preprocessing — Standardize / LogTransform / CyclicalEncode")
+        mlearn::Standardize stdT := CREATE()
+        $? := stdT->fit(xFwd)
+        AdvancedMath::Matrix stdZ := CREATE(1, 1)
+        IF stdT->apply(xFwd) THEN { stdZ := $= }
+        ELSE {
+            r->expectInt("stdT->apply(xFwd) succeeded", 0, 1)
+            RETURN (FAILURE("stdT->apply(xFwd) failed"))
+        }
+        r->expectFloat("standardize z[0]=(1-2.5)/sqrt(5/3)", stdZ->get(0, 0), 0.0 - 1.161895003862225, 1e-7)
+        r->expectFloat("standardize z[3]", stdZ->get(3, 0), 1.161895003862225, 1e-7)
+
+        AdvancedMath::Matrix logX := CREATE(3, 1)
+        logX->set(0, 0, 1.0)
+        logX->set(1, 0, 2.718281828459045)
+        logX->set(2, 0, 7.38905609893065)
+        mlearn::LogTransform logT := CREATE()
+        AdvancedMath::Matrix logZ := CREATE(1, 1)
+        IF logT->apply(logX) THEN { logZ := $= }
+        ELSE {
+            r->expectInt("logT->apply(logX) succeeded", 0, 1)
+            RETURN (FAILURE("logT->apply(logX) failed"))
+        }
+        r->expectFloat("log(1)=0", logZ->get(0, 0), 0.0, 1e-7)
+        r->expectFloat("log(e)=1", logZ->get(1, 0), 1.0, 1e-7)
+        r->expectFloat("log(e^2)=2", logZ->get(2, 0), 2.0, 1e-7)
+
+        AdvancedMath::Matrix cycX := CREATE(3, 1)
+        cycX->set(0, 0, 0.0)
+        cycX->set(1, 0, 6.0)
+        cycX->set(2, 0, 12.0)
+        mlearn::CyclicalEncode cycT := CREATE(24.0)
+        AdvancedMath::Matrix cycZ := CREATE(1, 1)
+        IF cycT->apply(cycX) THEN { cycZ := $= }
+        ELSE {
+            r->expectInt("cycT->apply(cycX) succeeded", 0, 1)
+            RETURN (FAILURE("cycT->apply(cycX) failed"))
+        }
+        r->expectInt("cyclical output columns = 2", cycZ->columns(), 2)
+        r->expectFloat("hour 0 -> sin=0", cycZ->get(0, 0), 0.0, 1e-7)
+        r->expectFloat("hour 0 -> cos=1", cycZ->get(0, 1), 1.0, 1e-7)
+        r->expectFloat("hour 6 -> sin=1", cycZ->get(1, 0), 1.0, 1e-7)
+        r->expectFloat("hour 12 -> cos=-1", cycZ->get(2, 1), 0.0 - 1.0, 1e-7)
+
+        r->beginSection("lasso / elastic_net (coordinate descent)")
+        mlearn::LinearFit lasso0 = EMPTY
+        IF mlearn::Models.lasso(xFwd, yFwd, 0.0) THEN { lasso0 := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.lasso succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.lasso failed"))
+        }
+        r->expectFloat("lasso(0) slope ~ ols 1.1", lasso0->coefficients()->get(1), 1.1, 0.001)
+        mlearn::LinearFit lassoBig = EMPTY
+        IF mlearn::Models.lasso(xFwd, yFwd, 10.0) THEN { lassoBig := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.lasso succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.lasso failed"))
+        }
+        r->expectFloat("lasso(big lambda) zeros the slope", lassoBig->coefficients()->get(1), 0.0, 0.001)
+        r->expectFloat("lasso(big) intercept = ymean 2.75", lassoBig->coefficients()->get(0), 2.75, 0.001)
+        mlearn::LinearFit enet = EMPTY
+        IF mlearn::Models.elasticNet(xFwd, yFwd, 0.0, 1.0) THEN { enet := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.elasticNet succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.elasticNet failed"))
+        }
+        r->expectFloat("elasticNet(0, a=1) = lasso(0) ~ 1.1", enet->coefficients()->get(1), 1.1, 0.001)
+        mlearn::LinearFit enetMid = EMPTY
+        IF mlearn::Models.elasticNet(xFwd, yFwd, 0.5, 0.5) THEN { enetMid := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.elasticNet succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.elasticNet failed"))
+        }
+        r->expectBool("elasticNet(0.5,0.5) shrinks slope", enetMid->coefficients()->get(1) < 1.1, TRUE)
+        r->expectBool("elasticNet slope stays positive", enetMid->coefficients()->get(1) > 0.0, TRUE)
+
+        r->beginSection("stepwise (forward selection)")
+        // y = 2*col0 + 1 (exactly); col1 is noise. Forward selection picks col0 only.
+        AdvancedMath::Matrix swX := CREATE(4, 2)
+        swX->set(0, 0, 1.0)
+        swX->set(0, 1, 2.0)
+        swX->set(1, 0, 2.0)
+        swX->set(1, 1, 1.0)
+        swX->set(2, 0, 3.0)
+        swX->set(2, 1, 4.0)
+        swX->set(3, 0, 4.0)
+        swX->set(3, 1, 3.0)
+        AdvancedMath::Vector swY := CREATE(4)
+        swY->set(0, 3.0)
+        swY->set(1, 5.0)
+        swY->set(2, 7.0)
+        swY->set(3, 9.0)
+        mlearn::StepwiseFit sw = EMPTY
+        IF mlearn::Models.stepwise(swX, swY, "forward") THEN { sw := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.stepwise succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.stepwise failed"))
+        }
+        r->expectInt("stepwise picks 1 feature (intercept+1 slope)", sw->coefficients()->length(), 2)
+        r->expectFloat("stepwise selected column = 0", sw->selectedColumns()->get(0), 0.0, 0.0)
+        AdvancedMath::Vector swp := CREATE(1)
+        IF sw->predict(swX) THEN { swp := $= }
+        ELSE {
+            r->expectInt("sw->predict(swX) succeeded", 0, 1)
+            RETURN (FAILURE("sw->predict(swX) failed"))
+        }
+        r->expectFloat("stepwise predict[0]=3", swp->get(0), 3.0, 0.0001)
+        r->expectFloat("stepwise predict[3]=9", swp->get(3), 9.0, 0.0001)
+
+        r->beginSection("group_fstat (nested-model F; single index = t²)")
+        int32[] grp
+        grp[0] = 1
+        float64 gf = 0.0
+        IF mlearn::Diagnostics.groupFstat(ffit, grp) THEN { gf = $= }
+        ELSE {
+            r->expectInt("mlearn::Diagnostics.groupFstat succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Diagnostics.groupFstat failed"))
+        }
+        // dropping the slope -> intercept-only; F = (Syy-RSS_u)/1 / (RSS_u/2) = 6.05/1.35
+        r->expectFloat("groupFstat([slope]) = 4.481 (= t^2)", gf, 4.481481481481482, 0.0001)
+
+        r->beginSection("knn (k-nearest-neighbors regression)")
+        AdvancedMath::Matrix knnX := CREATE(4, 1)
+        knnX->set(0, 0, 1.0)
+        knnX->set(1, 0, 2.0)
+        knnX->set(2, 0, 3.0)
+        knnX->set(3, 0, 4.0)
+        AdvancedMath::Vector knnY := CREATE(4)
+        knnY->set(0, 10.0)
+        knnY->set(1, 20.0)
+        knnY->set(2, 30.0)
+        knnY->set(3, 40.0)
+        mlearn::KnnFit k1 = EMPTY
+        IF mlearn::Models.knn(knnX, knnY, 1) THEN { k1 := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.knn succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.knn failed"))
+        }
+        AdvancedMath::Vector k1pred := CREATE(1)
+        IF k1->predict(knnX) THEN { k1pred := $= }
+        ELSE {
+            r->expectInt("k1->predict(knnX) succeeded", 0, 1)
+            RETURN (FAILURE("k1->predict(knnX) failed"))
+        }
+        r->expectFloat("knn(1) predict[0]=10 (self)", k1pred->get(0), 10.0, 0.0)
+        r->expectFloat("knn(1) predict[3]=40", k1pred->get(3), 40.0, 0.0)
+        AdvancedMath::Matrix qX := CREATE(1, 1)
+        qX->set(0, 0, 2.4)
+        AdvancedMath::Vector qp1 := CREATE(1)
+        IF k1->predict(qX) THEN { qp1 := $= }
+        ELSE {
+            r->expectInt("k1->predict(qX) succeeded", 0, 1)
+            RETURN (FAILURE("k1->predict(qX) failed"))
+        }
+        r->expectFloat("knn(1) query 2.4 -> nearest 20", qp1->get(0), 20.0, 0.0)
+        mlearn::KnnFit k2 = EMPTY
+        IF mlearn::Models.knn(knnX, knnY, 2) THEN { k2 := $= }
+        ELSE {
+            r->expectInt("mlearn::Models.knn succeeded", 0, 1)
+            RETURN (FAILURE("mlearn::Models.knn failed"))
+        }
+        AdvancedMath::Matrix q2 := CREATE(1, 1)
+        q2->set(0, 0, 2.5)
+        AdvancedMath::Vector qp2 := CREATE(1)
+        IF k2->predict(q2) THEN { qp2 := $= }
+        ELSE {
+            r->expectInt("k2->predict(q2) succeeded", 0, 1)
+            RETURN (FAILURE("k2->predict(q2) failed"))
+        }
+        r->expectFloat("knn(2) query 2.5 -> avg(20,30)=25", qp2->get(0), 25.0, 0.0)
+        r->expectFloat("knn(1) training residual[0]=0", k1->residuals()->get(0), 0.0, 0.0)
+
+        r->beginSection("preprocessing — OneHot / Spline")
+        // OneHot: single column of category codes [0,1,2] -> 3x3 indicator identity.
+        AdvancedMath::Matrix ohX := CREATE(3, 1)
+        ohX->set(0, 0, 0.0)
+        ohX->set(1, 0, 1.0)
+        ohX->set(2, 0, 2.0)
+        mlearn::OneHot ohT := CREATE()
+        $? := ohT->fit(ohX)
+        AdvancedMath::Matrix ohZ := CREATE(1, 1)
+        IF ohT->apply(ohX) THEN { ohZ := $= }
+        ELSE {
+            r->expectInt("ohT->apply(ohX) succeeded", 0, 1)
+            RETURN (FAILURE("ohT->apply(ohX) failed"))
+        }
+        r->expectInt("onehot output columns = 3", ohZ->columns(), 3)
+        r->expectFloat("onehot [0,0]=1", ohZ->get(0, 0), 1.0, 0.0)
+        r->expectFloat("onehot [1,1]=1", ohZ->get(1, 1), 1.0, 0.0)
+        r->expectFloat("onehot [2,2]=1", ohZ->get(2, 2), 1.0, 0.0)
+        r->expectFloat("onehot [0,1]=0", ohZ->get(0, 1), 0.0, 0.0)
+
+        // Spline: x=[0..4], 1 knot at 2 -> [x, (x-2)_+]
+        AdvancedMath::Matrix spX := CREATE(5, 1)
+        spX->set(0, 0, 0.0)
+        spX->set(1, 0, 1.0)
+        spX->set(2, 0, 2.0)
+        spX->set(3, 0, 3.0)
+        spX->set(4, 0, 4.0)
+        mlearn::Spline spT := CREATE(1)
+        $? := spT->fit(spX)
+        AdvancedMath::Matrix spZ := CREATE(1, 1)
+        IF spT->apply(spX) THEN { spZ := $= }
+        ELSE {
+            r->expectInt("spT->apply(spX) succeeded", 0, 1)
+            RETURN (FAILURE("spT->apply(spX) failed"))
+        }
+        r->expectInt("spline output columns = 2", spZ->columns(), 2)
+        r->expectFloat("spline [4,0]=x=4", spZ->get(4, 0), 4.0, 0.0)
+        r->expectFloat("spline [0,1]=(0-2)_+=0", spZ->get(0, 1), 0.0, 0.0)
+        r->expectFloat("spline [3,1]=(3-2)_+=1", spZ->get(3, 1), 1.0, 0.0)
+        r->expectFloat("spline [4,1]=(4-2)_+=2", spZ->get(4, 1), 2.0, 0.0)
+
+        // Pipeline — composition of Transforms (spec §5). Unblocked by the #87 fix.
+        r->beginSection("Pipeline (Transform composition)")
+
+        // Empty pipeline is the identity.
+        mlearn::Pipeline pEmpty := CREATE()
+        AdvancedMath::Matrix pX := CREATE(3, 1)
+        pX->set(0, 0, 1.0)
+        pX->set(1, 0, 2.0)
+        pX->set(2, 0, 6.0)
+        $? := pEmpty->fit(pX)
+        AdvancedMath::Matrix pIdent := CREATE(1, 1)
+        IF pEmpty->apply(pX) THEN { pIdent := $= }
+        ELSE {
+            r->expectInt("pEmpty->apply(pX) succeeded", 0, 1)
+            RETURN (FAILURE("pEmpty->apply(pX) failed"))
+        }
+        r->expectInt("empty pipeline size 0", pEmpty->size(), 0)
+        r->expectFloat("empty pipeline is identity [2,0]=6", pIdent->get(2, 0), 6.0, 0.0)
+
+        // Standardize alone, then the same thing through a 1-step pipeline:
+        // mean(1,2,6)=3, sd(ddof=1)=sqrt(7)=2.6457513
+        mlearn::Standardize sdDirect := CREATE()
+        $? := sdDirect->fit(pX)
+        AdvancedMath::Matrix sdOut := CREATE(1, 1)
+        IF sdDirect->apply(pX) THEN { sdOut := $= }
+        ELSE {
+            r->expectInt("sdDirect->apply(pX) succeeded", 0, 1)
+            RETURN (FAILURE("sdDirect->apply(pX) failed"))
+        }
+        mlearn::Standardize sdInPipe := CREATE()
+        mlearn::Pipeline p1 := CREATE()
+        $? := p1->add(sdInPipe)
+        $? := p1->fit(pX)
+        AdvancedMath::Matrix p1Out := CREATE(1, 1)
+        IF p1->apply(pX) THEN { p1Out := $= }
+        ELSE {
+            r->expectInt("p1->apply(pX) succeeded", 0, 1)
+            RETURN (FAILURE("p1->apply(pX) failed"))
+        }
+        r->expectInt("1-step pipeline size 1", p1->size(), 1)
+        r->expectFloat("pipeline == direct transform [0,0]", p1Out->get(0, 0), sdOut->get(0, 0), 1e-12)
+        r->expectFloat("pipeline == direct transform [2,0]", p1Out->get(2, 0), sdOut->get(2, 0), 1e-12)
+
+        // Two steps: each step must fit on its PREDECESSOR'S OUTPUT, not raw X.
+        // LogTransform -> Standardize composed by hand must equal the pipeline.
+        // (Order matters: LogTransform demands positive inputs, so it cannot
+        // follow Standardize's z-scores — the reverse chain returns FAILURE.)
+        mlearn::LogTransform l2 := CREATE()
+        mlearn::Standardize s2 := CREATE()
+        mlearn::Pipeline p2 := CREATE()
+        $? := p2->add(l2)
+        $? := p2->add(s2)
+        $? := p2->fit(pX)
+        AdvancedMath::Matrix p2Out := CREATE(1, 1)
+        IF p2->apply(pX) THEN { p2Out := $= }
+        ELSE {
+            r->expectInt("p2->apply(pX) succeeded", 0, 1)
+            RETURN (FAILURE("p2->apply(pX) failed"))
+        }
+        mlearn::LogTransform lHand := CREATE()
+        $? := lHand->fit(pX)
+        AdvancedMath::Matrix mid := CREATE(1, 1)
+        IF lHand->apply(pX) THEN { mid := $= }
+        ELSE {
+            r->expectInt("lHand->apply(pX) succeeded", 0, 1)
+            RETURN (FAILURE("lHand->apply(pX) failed"))
+        }
+        mlearn::Standardize sHand := CREATE()
+        $? := sHand->fit(mid)
+        AdvancedMath::Matrix handOut := CREATE(1, 1)
+        IF sHand->apply(mid) THEN { handOut := $= }
+        ELSE {
+            r->expectInt("sHand->apply(mid) succeeded", 0, 1)
+            RETURN (FAILURE("sHand->apply(mid) failed"))
+        }
+        r->expectInt("2-step pipeline size 2", p2->size(), 2)
+        r->expectFloat("2-step matches hand-composed [0,0]", p2Out->get(0, 0), handOut->get(0, 0), 1e-12)
+        r->expectFloat("2-step matches hand-composed [1,0]", p2Out->get(1, 0), handOut->get(1, 0), 1e-12)
+        r->expectFloat("2-step matches hand-composed [2,0]", p2Out->get(2, 0), handOut->get(2, 0), 1e-12)
+
+        // clone() is a deep copy: the clone reproduces the fitted result, and
+        // re-fitting the ORIGINAL on different data must not disturb the clone.
+        mlearn::Pipeline p2Copy := p2->clone()
+        AdvancedMath::Matrix copyOut := CREATE(1, 1)
+        IF p2Copy->apply(pX) THEN { copyOut := $= }
+        ELSE {
+            r->expectInt("p2Copy->apply(pX) succeeded", 0, 1)
+            RETURN (FAILURE("p2Copy->apply(pX) failed"))
+        }
+        r->expectInt("clone preserves size", p2Copy->size(), 2)
+        r->expectFloat("clone reproduces fitted output [2,0]", copyOut->get(2, 0), p2Out->get(2, 0), 1e-12)
+        AdvancedMath::Matrix pOther := CREATE(3, 1)
+        pOther->set(0, 0, 10.0)
+        pOther->set(1, 0, 20.0)
+        pOther->set(2, 0, 60.0)
+        $? := p2->fit(pOther)
+        AdvancedMath::Matrix copyAfter := CREATE(1, 1)
+        IF p2Copy->apply(pX) THEN { copyAfter := $= }
+        ELSE {
+            r->expectInt("p2Copy->apply(pX) succeeded", 0, 1)
+            RETURN (FAILURE("p2Copy->apply(pX) failed"))
+        }
+        r->expectFloat("clone unaffected by refitting the original", copyAfter->get(2, 0), p2Out->get(2, 0), 1e-12)
+
+        // A Pipeline IS a Transform, so it nests inside another Pipeline.
+        mlearn::Standardize sNest := CREATE()
+        mlearn::Pipeline inner := CREATE()
+        $? := inner->add(sNest)
+        mlearn::Pipeline outer := CREATE()
+        $? := outer->add(inner)
+        $? := outer->fit(pX)
+        AdvancedMath::Matrix nestOut := CREATE(1, 1)
+        IF outer->apply(pX) THEN { nestOut := $= }
+        ELSE {
+            r->expectInt("outer->apply(pX) succeeded", 0, 1)
+            RETURN (FAILURE("outer->apply(pX) failed"))
+        }
+        r->expectFloat("nested pipeline == direct transform [0,0]", nestOut->get(0, 0), sdOut->get(0, 0), 1e-12)
+        r->expectFloat("nested pipeline == direct transform [2,0]", nestOut->get(2, 0), sdOut->get(2, 0), 1e-12)
+
+        // ── M7 / STATUS-contract tests, written BEFORE the implementation ──────
+        // These pin behaviour that does not exist yet (backward, forward_stagewise)
+        // plus the recoverable-failure contract introduced 2026-08-03. Expected to
+        // FAIL until M7 lands; that is the point.
+
+        r->beginSection("recoverable failures return STATUS, never PANIC")
+
+        // Fixture: col0 carries the signal (OLS slope 1.1, intercept 0); col1 is
+        // identically zero, so it explains nothing. Any honest selection method
+        // must keep col0 and drop col1.
+        AdvancedMath::Matrix m7X := CREATE(4, 2)
+        m7X->set(0, 0, 1.0)
+        m7X->set(1, 0, 2.0)
+        m7X->set(2, 0, 3.0)
+        m7X->set(3, 0, 4.0)
+        m7X->set(0, 1, 0.0)
+        m7X->set(1, 1, 0.0)
+        m7X->set(2, 1, 0.0)
+        m7X->set(3, 1, 0.0)
+        AdvancedMath::Vector m7Y := CREATE(4)
+        m7Y->set(0, 1.0)
+        m7Y->set(1, 3.0)
+        m7Y->set(2, 2.0)
+        m7Y->set(3, 5.0)
+
+        // An unsupported `kind` is recoverable: FAILURE, not a dead process.
+        boolean m7BadKind = FALSE
+        IF mlearn::Models.stepwise(m7X, m7Y, "sideways") THEN { m7BadKind = FALSE }
+        ELSE { m7BadKind = TRUE }
+        r->expectBool("stepwise: unsupported kind returns FAILURE", m7BadKind, TRUE)
+
+        // A shape mismatch is the caller's bug, but still recoverable.
+        AdvancedMath::Vector m7Short := CREATE(3)
+        m7Short->set(0, 1.0)
+        m7Short->set(1, 2.0)
+        m7Short->set(2, 3.0)
+        boolean m7Mismatch = FALSE
+        IF mlearn::Models.ols(m7X, m7Short) THEN { m7Mismatch = FALSE }
+        ELSE { m7Mismatch = TRUE }
+        r->expectBool("ols: X/y length mismatch returns FAILURE", m7Mismatch, TRUE)
+
+        // A negative lambda is recoverable.
+        boolean m7BadLambda = FALSE
+        IF mlearn::Models.ridge(m7X, m7Y, 0.0 - 1.0) THEN { m7BadLambda = FALSE }
+        ELSE { m7BadLambda = TRUE }
+        r->expectBool("ridge: negative lambda returns FAILURE", m7BadLambda, TRUE)
+
+        // Data conditions are recoverable — this one used to kill the process.
+        AdvancedMath::Matrix m7Neg := CREATE(2, 1)
+        m7Neg->set(0, 0, 1.0)
+        m7Neg->set(1, 0, 0.0 - 5.0)
+        mlearn::LogTransform m7Log := CREATE()
+        $? := m7Log->fit(m7Neg)
+        boolean m7NonPositive = FALSE
+        IF m7Log->apply(m7Neg) THEN { m7NonPositive = FALSE }
+        ELSE { m7NonPositive = TRUE }
+        r->expectBool("LogTransform: non-positive input returns FAILURE", m7NonPositive, TRUE)
+
+        // A pipeline surfaces a step's failure instead of dying with it.
+        mlearn::LogTransform m7PipeLog := CREATE()
+        mlearn::Pipeline m7Pipe := CREATE()
+        $? := m7Pipe->add(m7PipeLog)
+        boolean m7PipeFailed = FALSE
+        IF m7Pipe->apply(m7Neg) THEN { m7PipeFailed = FALSE }
+        ELSE { m7PipeFailed = TRUE }
+        r->expectBool("Pipeline: a failing step returns FAILURE", m7PipeFailed, TRUE)
+
+        r->beginSection("stepwise — backward elimination (M7, not yet implemented)")
+
+        // SEMANTICS PINNED HERE: start from all columns; repeatedly drop the column
+        // whose removal raises RSS the least, while that rise is within tolerance;
+        // never drop the last column; refit OLS on the survivors. On this fixture
+        // col1 is identically zero, so dropping it raises RSS by exactly 0 — it
+        // must go, and the result must equal forward selection on the same data.
+        boolean m7BackRan = FALSE
+        IF mlearn::Models.stepwise(m7X, m7Y, "backward") THEN {
+            mlearn::StepwiseFit m7Back := $=
+            m7BackRan = TRUE
+            r->expectInt("backward: keeps 1 column (intercept + 1 slope)", m7Back->coefficients()->length(), 2)
+            r->expectFloat("backward: slope is col0's 1.1", m7Back->coefficients()->get(1), 1.1, 1e-7)
+            r->expectFloat("backward: intercept ~0", m7Back->coefficients()->get(0), 0.0, 1e-7)
+        }
+        r->expectBool("backward: runs", m7BackRan, TRUE)
+
+        r->beginSection("stepwise — forward stagewise (M7, not yet implemented)")
+
+        // SEMANTICS PINNED HERE: incremental, NOT a least-squares refit. Start at
+        // beta = 0 with residual y; repeatedly take a small step of size EPS toward
+        // the column most correlated with the current residual. A zero column has
+        // zero correlation forever, so it is never stepped. The result is SHRUNKEN:
+        // the slope approaches the OLS 1.1 from below and must not overshoot it.
+        // Property-based on purpose — an iterative solver should not be pinned to
+        // an exact constant (build-spec §10 allows the looser bar here).
+        boolean m7StageRan = FALSE
+        IF mlearn::Models.stepwise(m7X, m7Y, "forward_stagewise") THEN {
+            mlearn::StepwiseFit m7Stage := $=
+            m7StageRan = TRUE
+            float64 m7StageSlope = m7Stage->coefficients()->get(1)
+            r->expectBool("forward_stagewise: slope is positive", m7StageSlope > 0.0, TRUE)
+            r->expectBool("forward_stagewise: shrunken, does not overshoot OLS", m7StageSlope <= 1.1000001, TRUE)
+            r->expectBool("forward_stagewise: close to OLS after enough steps", m7StageSlope > 1.0, TRUE)
+        }
+        r->expectBool("forward_stagewise: runs", m7StageRan, TRUE)
+
+        // ── Model interface (spec §5 Types) — written before the implementation ──
+        // The point of Model is polymorphism: one binding type, many estimators,
+        // each yielding a Fitted. Without it every estimator is only reachable as
+        // a concrete namespace call, so nothing can accept "a model" generically
+        // (cross-validation, model comparison). These tests fit THROUGH the
+        // interface — the concrete class appears only at CREATE.
+        r->beginSection("Model interface — polymorphic fit")
+
+        mlearn::Model m7Ols := CREATE mlearn::OlsModel()
+        boolean m7OlsRan = FALSE
+        IF m7Ols->fit(xFwd, yFwd) THEN {
+            mlearn::Fitted m7OlsFit := $=
+            m7OlsRan = TRUE
+            r->expectFloat("Model: ols slope 1.1", m7OlsFit->coefficients()->get(1), 1.1, 1e-7)
+        }
+        r->expectBool("Model: OlsModel fits through the interface", m7OlsRan, TRUE)
+
+        // Same binding type, different estimator, different answer — and the
+        // hyperparameter rides on the model object, not the call.
+        mlearn::Model m7Ridge := CREATE mlearn::RidgeModel(1.0)
+        boolean m7RidgeRan = FALSE
+        IF m7Ridge->fit(xFwd, yFwd) THEN {
+            mlearn::Fitted m7RidgeFit := $=
+            m7RidgeRan = TRUE
+            r->expectFloat("Model: ridge(1.0) slope shrinks to 22/24", m7RidgeFit->coefficients()->get(1), 0.9166666666666666, 1e-7)
+        }
+        r->expectBool("Model: RidgeModel fits through the interface", m7RidgeRan, TRUE)
+
+        // A Fitted that is NOT a LinearFit, proving the return really is the
+        // interface and not one concrete class in disguise.
+        mlearn::Model m7Knn := CREATE mlearn::KnnModel(1)
+        boolean m7KnnRan = FALSE
+        IF m7Knn->fit(xFwd, yFwd) THEN {
+            mlearn::Fitted m7KnnFit := $=
+            m7KnnRan = TRUE
+            AdvancedMath::Vector m7KnnPred := CREATE(1)
+            IF m7KnnFit->predict(xFwd) THEN { m7KnnPred := $= }
+            ELSE {
+                r->expectInt("Model: knn predict succeeded", 0, 1)
+                RETURN (FAILURE("Model: knn predict failed"))
+            }
+            r->expectFloat("Model: knn(1) predicts its own training point", m7KnnPred->get(0), 1.0, 1e-7)
+        }
+        r->expectBool("Model: KnnModel fits through the interface", m7KnnRan, TRUE)
+
+        // A recoverable failure crosses the interface as STATUS, not a PANIC.
+        boolean m7ModelFailed = FALSE
+        IF m7Ols->fit(m7X, m7Short) THEN { m7ModelFailed = FALSE }
+        ELSE { m7ModelFailed = TRUE }
+        r->expectBool("Model: failure propagates as STATUS", m7ModelFailed, TRUE)
+
+        r->beginSection("edge cases and input validation")
+        edgePredictWidth(r)
+        edgeApplyWidth(r)
+        edgeOneHot(r)
+        edgeSpline(r)
+        edgeKnn(r)
+        edgeConvergence(r)
+        edgeNonFinite(r)
+        edgeDegenerate(r)
+        edgePipeline(r)
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("mlearntest had failures"))
+        }
+        printline("mlearntest ok")
+        RETURN (SUCCESS)
+    }
+
+    // ── edge cases and input validation ──────────────────────────────────────
+    // Each helper below pins one corner of the module contract (interfaces.ev):
+    // fit / apply / predict report a recoverable failure as STATUS FAILURE —
+    // never a PANIC, never an abort, never a silently wrong answer.
+
+    /// A NaN, made at run time (a literal NaN is a compile error by design).
+    METHOD nan() RETURNS float64 {
+        float64 zero = 0.0
+        RETURN (zero / zero)
+    }
+    /// +Infinity, made at run time.
+    METHOD inf() RETURNS float64 {
+        float64 zero = 0.0
+        RETURN (1.0 / zero)
+    }
+
+    /// A rows × cols matrix of full column rank: x[i, j] = (i+1)(j+1) + 0.1·i²·j².
+    METHOD edgeMatrix(int64 rows, int64 cols) RETURNS AdvancedMath::Matrix {
+        AdvancedMath::Matrix m := CREATE(rows, cols)
+        FOR i = 0 UNTIL rows {
+            FOR j = 0 UNTIL cols {
+                float64 fi = i INTO float64
+                float64 fj = j INTO float64
+                m->set(i, j, ((fi + 1.0) * (fj + 1.0)) + (0.1 * fi * fi * fj * fj))
+            }
+        }
+        RETURN (m)
+    }
+    /// The five-element response the width fixtures are fitted against.
+    METHOD edgeY() RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector y := CREATE(5)
+        y->set(0, 3.0)
+        y->set(1, 5.0)
+        y->set(2, 6.0)
+        y->set(3, 9.0)
+        y->set(4, 10.0)
+        RETURN (y)
+    }
+    /// A 3 × 1 column [a, b, c].
+    METHOD column3(float64 a, float64 b, float64 c) RETURNS AdvancedMath::Matrix {
+        AdvancedMath::Matrix m := CREATE(3, 1)
+        m->set(0, 0, a)
+        m->set(1, 0, b)
+        m->set(2, 0, c)
+        RETURN (m)
+    }
+    /// A length-3 vector [a, b, c].
+    METHOD vector3(float64 a, float64 b, float64 c) RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector v := CREATE(3)
+        v->set(0, a)
+        v->set(1, b)
+        v->set(2, c)
+        RETURN (v)
+    }
+
+    /// TRUE when f->predict(x) reports FAILURE.
+    METHOD predictFails(REFERENCE mlearn::Fitted f, REFERENCE AdvancedMath::Matrix x) RETURNS boolean {
+        boolean failed = FALSE
+        IF f->predict(x) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// TRUE when t->apply(x) reports FAILURE.
+    METHOD applyFails(REFERENCE mlearn::Transform t, REFERENCE AdvancedMath::Matrix x) RETURNS boolean {
+        boolean failed = FALSE
+        IF t->apply(x) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// TRUE when t->fit(x) reports FAILURE.
+    METHOD fitFails(MUTABLE REFERENCE mlearn::Transform t, REFERENCE AdvancedMath::Matrix x) RETURNS boolean {
+        STATUS st = t->fit(x)
+        boolean failed = FALSE
+        IF st IS FAILURE THEN { failed = TRUE }
+        RETURN (failed)
+    }
+    /// The message a FAILURE carries ("" for any other STATUS).
+    METHOD failureMessage(STATUS st) RETURNS String {
+        String captured = ""
+        MATCH st {
+            WHEN SUCCESS:              { captured = "" }
+            WHEN FAILURE(msg):         { captured := msg }
+            WHEN PARTIAL_SUCCESS(msg): { captured = "" }
+        }
+        RETURN (captured)
+    }
+
+    /// predict on an x whose width differs from the fit's feature count.
+    METHOD edgePredictWidth(MUTABLE REFERENCE evTest::TestRunner r) {
+        AdvancedMath::Matrix x1 := edgeMatrix(5, 1)
+        AdvancedMath::Matrix x2 := edgeMatrix(5, 2)
+        AdvancedMath::Matrix x3 := edgeMatrix(5, 3)
+        AdvancedMath::Vector y := edgeY()
+        mlearn::LinearFit lin = EMPTY
+        IF mlearn::Models.ols(x2, y) THEN { lin := $RETURNED }
+        ELSE { RETURN }
+        mlearn::PCRFit pcr = EMPTY
+        IF mlearn::Models.pcr(x2, y, 2) THEN { pcr := $RETURNED }
+        ELSE { RETURN }
+        mlearn::KnnFit knn = EMPTY
+        IF mlearn::Models.knn(x2, y, 2) THEN { knn := $RETURNED }
+        ELSE { RETURN }
+        mlearn::StepwiseFit sw = EMPTY
+        IF mlearn::Models.stepwise(x2, y, "forward") THEN { sw := $RETURNED }
+        ELSE { RETURN }
+        r->expectBool("LinearFit.predict: 1-column x on a 2-feature fit fails", predictFails(lin, x1), TRUE)
+        r->expectBool("LinearFit.predict: 3-column x on a 2-feature fit fails", predictFails(lin, x3), TRUE)
+        r->expectBool("LinearFit.predict: 2-column x succeeds", predictFails(lin, x2), FALSE)
+        r->expectBool("PCRFit.predict: 1-column x on a 2-feature fit fails", predictFails(pcr, x1), TRUE)
+        r->expectBool("PCRFit.predict: 3-column x on a 2-feature fit fails", predictFails(pcr, x3), TRUE)
+        r->expectBool("PCRFit.predict: 2-column x succeeds", predictFails(pcr, x2), FALSE)
+        r->expectBool("KnnFit.predict: 1-column x on a 2-feature fit fails", predictFails(knn, x1), TRUE)
+        r->expectBool("KnnFit.predict: 3-column x on a 2-feature fit fails", predictFails(knn, x3), TRUE)
+        r->expectBool("KnnFit.predict: 2-column x succeeds", predictFails(knn, x2), FALSE)
+        r->expectBool("StepwiseFit.predict: 1-column x on a 2-feature fit fails", predictFails(sw, x1), TRUE)
+        r->expectBool("StepwiseFit.predict: 3-column x on a 2-feature fit fails", predictFails(sw, x3), TRUE)
+        r->expectBool("StepwiseFit.predict: 2-column x succeeds", predictFails(sw, x2), FALSE)
+    }
+
+    /// apply on an x whose width differs from the width fit saw.
+    METHOD edgeApplyWidth(MUTABLE REFERENCE evTest::TestRunner r) {
+        AdvancedMath::Matrix x1 := edgeMatrix(5, 1)
+        AdvancedMath::Matrix x2 := edgeMatrix(5, 2)
+        AdvancedMath::Matrix x3 := edgeMatrix(5, 3)
+        mlearn::Standardize st := CREATE()
+        $? := st->fit(x2)
+        // OneHot needs integer codes: two columns of codes {0, 1, 2}.
+        AdvancedMath::Matrix codes := CREATE(3, 2)
+        AdvancedMath::Matrix codes1 := CREATE(3, 1)
+        AdvancedMath::Matrix codes3 := CREATE(3, 3)
+        FOR i = 0 UNTIL 3 {
+            float64 code = i INTO float64
+            codes->set(i, 0, code)
+            codes->set(i, 1, code)
+            codes1->set(i, 0, code)
+            codes3->set(i, 0, code)
+            codes3->set(i, 1, code)
+            codes3->set(i, 2, code)
+        }
+        mlearn::OneHot oh := CREATE()
+        $? := oh->fit(codes)
+        r->expectBool("Standardize.apply: 1-column x after a 2-column fit fails", applyFails(st, x1), TRUE)
+        r->expectBool("Standardize.apply: 3-column x after a 2-column fit fails", applyFails(st, x3), TRUE)
+        r->expectBool("Standardize.apply: 2-column x succeeds", applyFails(st, x2), FALSE)
+        r->expectBool("OneHot.apply: 1-column x after a 2-column fit fails", applyFails(oh, codes1), TRUE)
+        r->expectBool("OneHot.apply: 3-column x after a 2-column fit fails", applyFails(oh, codes3), TRUE)
+        r->expectBool("OneHot.apply: 2-column x succeeds", applyFails(oh, codes), FALSE)
+    }
+
+    /// TRUE when OneHot.fit rejects a column holding `bad` beside the codes 0 and 1.
+    METHOD oneHotFitFails(float64 bad) RETURNS boolean {
+        mlearn::OneHot oh := CREATE()
+        AdvancedMath::Matrix x := column3(0.0, 1.0, bad)
+        RETURN (fitFails(oh, x))
+    }
+    /// TRUE when a OneHot fitted on {0, 1, 2} rejects `code` at apply.
+    METHOD oneHotApplyFails(float64 code) RETURNS boolean {
+        mlearn::OneHot oh := CREATE()
+        AdvancedMath::Matrix fitX := column3(0.0, 1.0, 2.0)
+        $? := oh->fit(fitX)
+        AdvancedMath::Matrix x := column3(0.0, code, 1.0)
+        RETURN (applyFails(oh, x))
+    }
+    /// An unseen but valid code (5, beyond the 3 categories fit saw) encodes as zeros.
+    METHOD oneHotUnseen(MUTABLE REFERENCE evTest::TestRunner r) {
+        mlearn::OneHot oh := CREATE()
+        AdvancedMath::Matrix fitX := column3(0.0, 1.0, 2.0)
+        $? := oh->fit(fitX)
+        AdvancedMath::Matrix x := column3(0.0, 5.0, 1.0)
+        IF oh->apply(x) THEN {
+            AdvancedMath::Matrix z := $RETURNED
+            r->expectInt("OneHot: unseen code keeps 3 output columns", z->columns(), 3)
+            float64 rowSum = z->get(1, 0) + z->get(1, 1) + z->get(1, 2)
+            r->expectFloat("OneHot: unseen code 5 encodes as all zeros", rowSum, 0.0, 0.0)
+            r->expectFloat("OneHot: the seen code beside it still encodes", z->get(2, 1), 1.0, 0.0)
+        }
+        ELSE { r->expectBool("OneHot: unseen code 5 succeeds", FALSE, TRUE) }
+    }
+    /// OneHot code validation, at fit and at apply.
+    METHOD edgeOneHot(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("OneHot.fit: NaN code fails", oneHotFitFails(nan()), TRUE)
+        r->expectBool("OneHot.fit: +Inf code fails", oneHotFitFails(inf()), TRUE)
+        r->expectBool("OneHot.fit: fractional code 2.5 fails", oneHotFitFails(2.5), TRUE)
+        r->expectBool("OneHot.fit: negative code -1 fails", oneHotFitFails(0.0 - 1.0), TRUE)
+        r->expectBool("OneHot.fit: code 3e9 (past int32) fails", oneHotFitFails(3e9), TRUE)
+        r->expectBool("OneHot.apply: NaN code fails", oneHotApplyFails(nan()), TRUE)
+        r->expectBool("OneHot.apply: fractional code 2.5 fails", oneHotApplyFails(2.5), TRUE)
+        r->expectBool("OneHot.apply: negative code -1 fails", oneHotApplyFails(0.0 - 1.0), TRUE)
+        r->expectBool("OneHot.apply: code 3e9 (past int32) fails", oneHotApplyFails(3e9), TRUE)
+        oneHotUnseen(r)
+    }
+
+    /// TRUE when Spline(1).fit rejects a rows × cols x.
+    METHOD splineFitFails(int64 rows, int64 cols) RETURNS boolean {
+        mlearn::Spline sp := CREATE(1)
+        AdvancedMath::Matrix x := edgeMatrix(rows, cols)
+        RETURN (fitFails(sp, x))
+    }
+    /// TRUE when a Spline(1) fitted on a valid column rejects a rows × cols x at apply.
+    METHOD splineApplyFails(int64 rows, int64 cols) RETURNS boolean {
+        mlearn::Spline sp := CREATE(1)
+        AdvancedMath::Matrix fitX := edgeMatrix(5, 1)
+        $? := sp->fit(fitX)
+        AdvancedMath::Matrix x := edgeMatrix(rows, cols)
+        RETURN (applyFails(sp, x))
+    }
+    /// Spline takes exactly one column, and fit needs a row.
+    METHOD edgeSpline(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("Spline.fit: 0 rows fails", splineFitFails(0, 1), TRUE)
+        r->expectBool("Spline.fit: 0 columns fails", splineFitFails(5, 0), TRUE)
+        r->expectBool("Spline.fit: 2 columns fails", splineFitFails(5, 2), TRUE)
+        r->expectBool("Spline.apply: 0 columns fails", splineApplyFails(5, 0), TRUE)
+        r->expectBool("Spline.apply: 2 columns fails", splineApplyFails(5, 2), TRUE)
+    }
+
+    /// TRUE when Models.knn(x, y, 2) reports FAILURE.
+    METHOD knnFitFails(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y) RETURNS boolean {
+        boolean failed = FALSE
+        IF mlearn::Models.knn(x, y, 2) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// k = n over a training set whose last row is so far away its squared distance
+    /// overflows to +Inf: the prediction is still the mean of every y.
+    METHOD knnFarRow(MUTABLE REFERENCE evTest::TestRunner r) {
+        AdvancedMath::Matrix x := column3(0.0, 1.0, 1e200)
+        AdvancedMath::Vector y := vector3(1.0, 2.0, 3.0)
+        AdvancedMath::Matrix q := CREATE(1, 1)
+        q->set(0, 0, 0.0)
+        IF mlearn::Models.knn(x, y, 3) THEN {
+            mlearn::KnnFit fit := $RETURNED
+            IF fit->predict(q) THEN {
+                AdvancedMath::Vector pred := $RETURNED
+                r->expectFloat("KnnFit: k = n with an +Inf distance averages every y", pred->get(0), 2.0, 1e-12)
+            }
+            ELSE { r->expectBool("KnnFit: far-row predict succeeds", FALSE, TRUE) }
+        }
+        ELSE { r->expectBool("KnnFit: far-row fit succeeds", FALSE, TRUE) }
+    }
+    /// knn rejects non-finite training data and queries.
+    METHOD edgeKnn(MUTABLE REFERENCE evTest::TestRunner r) {
+        AdvancedMath::Matrix goodX := column3(0.0, 1.0, 2.0)
+        AdvancedMath::Vector goodY := vector3(1.0, 2.0, 3.0)
+        AdvancedMath::Matrix nanX := column3(0.0, nan(), 2.0)
+        AdvancedMath::Vector nanY := vector3(1.0, nan(), 3.0)
+        AdvancedMath::Matrix nanQ := CREATE(1, 1)
+        nanQ->set(0, 0, nan())
+        r->expectBool("knn: NaN in training x fails", knnFitFails(nanX, goodY), TRUE)
+        r->expectBool("knn: NaN in training y fails", knnFitFails(goodX, nanY), TRUE)
+        IF mlearn::Models.knn(goodX, goodY, 2) THEN {
+            mlearn::KnnFit fit := $RETURNED
+            r->expectBool("KnnFit.predict: NaN query fails", predictFails(fit, nanQ), TRUE)
+        }
+        ELSE { r->expectBool("knn: finite fixture fits", FALSE, TRUE) }
+        knnFarRow(r)
+    }
+
+    /// Highly collinear columns (correlation ≈ 0.9995) and a tiny lambda: coordinate
+    /// descent crawls along the valley of the objective, shrinking its error by only
+    /// ρ² ≈ 0.999 a sweep, so it is still moving by ~1e-3 after 1000 sweeps. (Far
+    /// stronger collinearity would NOT work: each sweep's movement falls under the
+    /// 1e-10 tolerance at once, and descent "converges" where it stands.)
+    METHOD enetStalls() RETURNS boolean {
+        AdvancedMath::Matrix x := CREATE(5, 2)
+        AdvancedMath::Vector y := CREATE(5)
+        // x1 = x0 + 0.05·d, with d centered and orthogonal to x0; y = x0 + 2·x1 exactly.
+        float64[] d
+        d[0] = 1.0
+        d[1] = 0.0 - 1.0
+        d[2] = 0.0
+        d[3] = 0.0 - 1.0
+        d[4] = 1.0
+        FOR i = 0 UNTIL 5 {
+            float64 t = (i + 1) INTO float64
+            float64 t1 = t + (0.05 * d[i])
+            x->set(i, 0, t)
+            x->set(i, 1, t1)
+            y->set(i, t + (2.0 * t1))
+        }
+        boolean failed = FALSE
+        IF mlearn::Models.elasticNet(x, y, 1e-12, 1.0) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// A least-squares slope (1.005) that is not a multiple of the stagewise step
+    /// (0.01): the path oscillates around it and never stops on its own.
+    METHOD stagewiseStalls() RETURNS boolean {
+        AdvancedMath::Matrix x := CREATE(4, 1)
+        AdvancedMath::Vector y := CREATE(4)
+        FOR i = 0 UNTIL 4 {
+            float64 t = (i + 1) INTO float64
+            x->set(i, 0, t)
+            y->set(i, 1.005 * t)
+        }
+        boolean failed = FALSE
+        IF mlearn::Models.stepwise(x, y, "forward_stagewise") THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// Iterative solvers report hitting their cap instead of returning the last iterate.
+    METHOD edgeConvergence(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("elasticNet: no convergence in 1000 sweeps fails", enetStalls(), TRUE)
+        r->expectBool("stepwise forward_stagewise: no convergence in 200000 steps fails", stagewiseStalls(), TRUE)
+    }
+
+    /// TRUE when ridge rejects lambda.
+    METHOD ridgeFails(float64 lambda) RETURNS boolean {
+        AdvancedMath::Matrix x := edgeMatrix(5, 2)
+        AdvancedMath::Vector y := edgeY()
+        boolean failed = FALSE
+        IF mlearn::Models.ridge(x, y, lambda) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// TRUE when elasticNet rejects (lambda, alpha).
+    METHOD enetFails(float64 lambda, float64 alpha) RETURNS boolean {
+        AdvancedMath::Matrix x := edgeMatrix(5, 2)
+        AdvancedMath::Vector y := edgeY()
+        boolean failed = FALSE
+        IF mlearn::Models.elasticNet(x, y, lambda, alpha) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// TRUE when weightedOls rejects a weight vector holding w.
+    METHOD weightedFails(float64 w) RETURNS boolean {
+        AdvancedMath::Matrix x := column3(1.0, 2.0, 3.0)
+        AdvancedMath::Vector y := vector3(2.0, 4.5, 5.5)
+        AdvancedMath::Vector wts := vector3(1.0, w, 1.0)
+        boolean failed = FALSE
+        IF mlearn::Causal.weightedOls(x, y, wts) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// TRUE when LogTransform.apply rejects an x holding v.
+    METHOD logFails(float64 v) RETURNS boolean {
+        mlearn::LogTransform lt := CREATE()
+        AdvancedMath::Matrix x := column3(1.0, v, 2.0)
+        RETURN (applyFails(lt, x))
+    }
+    /// NaN and ±Inf hyperparameters and inputs are refused, not propagated.
+    METHOD edgeNonFinite(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("ridge: NaN lambda fails", ridgeFails(nan()), TRUE)
+        r->expectBool("ridge: +Inf lambda fails", ridgeFails(inf()), TRUE)
+        r->expectBool("elasticNet: NaN lambda fails", enetFails(nan(), 0.5), TRUE)
+        r->expectBool("elasticNet: NaN alpha fails", enetFails(0.1, nan()), TRUE)
+        r->expectBool("weightedOls: NaN weight fails", weightedFails(nan()), TRUE)
+        r->expectBool("weightedOls: +Inf weight fails", weightedFails(inf()), TRUE)
+        r->expectBool("LogTransform.apply: NaN input fails", logFails(nan()), TRUE)
+        r->expectBool("LogTransform.apply: +Inf input fails", logFails(inf()), TRUE)
+    }
+
+    /// A constant column standardizes to 0.0; the other column standardizes normally.
+    METHOD standardizeConstant(MUTABLE REFERENCE evTest::TestRunner r) {
+        AdvancedMath::Matrix x := CREATE(3, 2)
+        x->set(0, 0, 1.0)
+        x->set(1, 0, 2.0)
+        x->set(2, 0, 6.0)
+        x->set(0, 1, 4.0)
+        x->set(1, 1, 4.0)
+        x->set(2, 1, 4.0)
+        mlearn::Standardize st := CREATE()
+        r->expectBool("Standardize.fit: a constant column fits", fitFails(st, x), FALSE)
+        IF st->apply(x) THEN {
+            AdvancedMath::Matrix z := $RETURNED
+            r->expectFloat("Standardize: constant column row 0 -> 0", z->get(0, 1), 0.0, 0.0)
+            r->expectFloat("Standardize: constant column row 1 -> 0", z->get(1, 1), 0.0, 0.0)
+            r->expectFloat("Standardize: constant column row 2 -> 0", z->get(2, 1), 0.0, 0.0)
+            r->expectFloat("Standardize: other column (1-3)/sqrt(7)", z->get(0, 0), 0.0 - 0.7559289460184544, 1e-12)
+        }
+        ELSE { r->expectBool("Standardize: constant-column apply succeeds", FALSE, TRUE) }
+    }
+    /// vif on [signal, signal', constant]: the constant column's VIF is +Inf.
+    METHOD vifConstant(MUTABLE REFERENCE evTest::TestRunner r) {
+        AdvancedMath::Matrix x := CREATE(4, 3)
+        FOR i = 0 UNTIL 4 {
+            float64 t = (i + 1) INTO float64
+            x->set(i, 0, t)
+            x->set(i, 2, 5.0)
+        }
+        x->set(0, 1, 2.0)
+        x->set(1, 1, 1.0)
+        x->set(2, 1, 4.0)
+        x->set(3, 1, 3.0)
+        IF mlearn::Diagnostics.vif(x) THEN {
+            AdvancedMath::Vector v := $RETURNED
+            r->expectBool("vif: constant column is not finite", Math.isFinite(v->get(2)), FALSE)
+            r->expectBool("vif: constant column is +Inf (> 0)", v->get(2) > 0.0, TRUE)
+            r->expectBool("vif: column 0 stays finite", Math.isFinite(v->get(0)), TRUE)
+            r->expectBool("vif: column 1 stays finite", Math.isFinite(v->get(1)), TRUE)
+        }
+        ELSE { r->expectBool("vif: constant-column call succeeds", FALSE, TRUE) }
+    }
+    /// TRUE when pca rejects an all-constant x.
+    METHOD pcaConstantFails() RETURNS boolean {
+        AdvancedMath::Matrix x := CREATE(4, 2)
+        FOR i = 0 UNTIL 4 {
+            x->set(i, 0, 3.0)
+            x->set(i, 1, 7.0)
+        }
+        boolean failed = FALSE
+        IF mlearn::Decomposition.pca(x, 1) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// An exactly-determined OLS fit: n == k == 2, so the residual dof is 0.
+    METHOD saturatedFit() RETURNS mlearn::LinearFit {
+        AdvancedMath::Matrix x := CREATE(2, 1)
+        x->set(0, 0, 1.0)
+        x->set(1, 0, 2.0)
+        AdvancedMath::Vector y := CREATE(2)
+        y->set(0, 3.0)
+        y->set(1, 5.0)
+        mlearn::LinearFit fit = EMPTY
+        IF mlearn::Models.ols(x, y) THEN { fit := $RETURNED }
+        ELSE { UNREACHABLE! => "a 2 x 1 OLS fit succeeds" }
+        RETURN (fit)
+    }
+    /// TRUE when Standardize.fit rejects a rows × 2 x.
+    METHOD standardizeFitFails(int64 rows) RETURNS boolean {
+        mlearn::Standardize st := CREATE()
+        AdvancedMath::Matrix x := edgeMatrix(rows, 2)
+        RETURN (fitFails(st, x))
+    }
+    /// TRUE when coefStdErrors(fit, robust) reports FAILURE.
+    METHOD stdErrorsFail(REFERENCE mlearn::LinearFit fit, boolean robust) RETURNS boolean {
+        boolean failed = FALSE
+        IF mlearn::Diagnostics.coefStdErrors(fit, robust) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// TRUE when coefZScores(fit) reports FAILURE.
+    METHOD zScoresFail(REFERENCE mlearn::LinearFit fit) RETURNS boolean {
+        boolean failed = FALSE
+        IF mlearn::Diagnostics.coefZScores(fit) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// TRUE when groupFstat(fit, group) reports FAILURE.
+    METHOD groupFstatFails(REFERENCE mlearn::LinearFit fit, REFERENCE int32[] group) RETURNS boolean {
+        boolean failed = FALSE
+        IF mlearn::Diagnostics.groupFstat(fit, group) THEN { failed = FALSE }
+        ELSE { failed = TRUE }
+        RETURN (failed)
+    }
+    /// Degenerate data: too few rows, zero variance, zero residual dof.
+    METHOD edgeDegenerate(MUTABLE REFERENCE evTest::TestRunner r) {
+        mlearn::LinearFit sat := saturatedFit()
+        int32[] grp
+        grp[0] = 1
+        r->expectBool("Standardize.fit: 1 row fails", standardizeFitFails(1), TRUE)
+        r->expectBool("Standardize.fit: 0 rows fails", standardizeFitFails(0), TRUE)
+        standardizeConstant(r)
+        r->expectBool("pca: zero total variance fails", pcaConstantFails(), TRUE)
+        vifConstant(r)
+        r->expectBool("coefStdErrors (conventional): n == k fails", stdErrorsFail(sat, FALSE), TRUE)
+        r->expectBool("coefStdErrors (robust): n == k fails", stdErrorsFail(sat, TRUE), TRUE)
+        r->expectBool("coefZScores: n == k fails", zScoresFail(sat), TRUE)
+        r->expectBool("groupFstat: n == k fails", groupFstatFails(sat, grp), TRUE)
+    }
+
+    /// A step's own failure message survives the Pipeline wrapper.
+    METHOD edgePipeline(MUTABLE REFERENCE evTest::TestRunner r) {
+        mlearn::Pipeline identity := CREATE()
+        mlearn::LogTransform lt := CREATE()
+        mlearn::Pipeline p := CREATE()
+        $? := p->add(identity)
+        $? := p->add(lt)
+        AdvancedMath::Matrix x := column3(1.0, 0.0 - 2.0, 3.0)
+        String msg := failureMessage(p->fit(x))
+        r->expectBool("Pipeline: fit failure names step 1", msg->contains("step 1"), TRUE)
+        r->expectBool("Pipeline: fit failure carries the step's message", msg->contains("LogTransform: inputs must be positive"), TRUE)
+    }
+}

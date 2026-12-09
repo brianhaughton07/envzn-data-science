@@ -1,0 +1,102 @@
+// Uniform.ev — the continuous uniform distribution on [a, b].
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS Uniform IMPLEMENTS Distribution {
+    // The lower bound a.
+    PRIVATE float64 lo
+    // The upper bound b, > a.
+    PRIVATE float64 hi
+
+    /// Creates U(a, b).
+    ///
+    /// Fails:   PANIC MathError when a or b is NaN or infinite, or b <= a.
+    INIT(float64 a, float64 b) {
+        IF (NOT Math.isFinite(a)) OR (NOT Math.isFinite(b)) THEN {
+            PANIC MathError("Uniform: bounds must be finite")
+        }
+        IF b <= a THEN {
+            PANIC MathError("Uniform: require b > a")
+        }
+        .lo = a
+        .hi = b
+    }
+
+    /// The Uniform density: 1/(b−a) on [a, b], 0 outside.
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        IF (x < .lo) OR (x > .hi) THEN {
+            RETURN (0.0)
+        }
+        RETURN (1.0 / (.hi - .lo))
+    }
+    /// The Uniform CDF: 0 below a, (x−a)/(b−a) on [a, b], 1 above b.
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        IF x < .lo THEN {
+            RETURN (0.0)
+        }
+        IF x > .hi THEN {
+            RETURN (1.0)
+        }
+        RETURN ((x - .lo) / (.hi - .lo))
+    }
+    /// The Uniform quantile a + p·(b−a).
+    ///
+    /// Fails:   PANIC MathError when p is NaN or outside [0, 1].
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p < 0.0) OR (p > 1.0) THEN {
+            PANIC MathError("Uniform.quantile: p must be in [0, 1]")
+        }
+        RETURN (.lo + (p * (.hi - .lo)))
+    }
+    /// The mean (a+b)/2.
+    ///
+    /// Fails:   never.
+    METHOD mean() RETURNS float64 {
+        RETURN ((.lo + .hi) / 2.0)
+    }
+    /// The variance (b−a)²/12.
+    ///
+    /// Fails:   never.
+    METHOD variance() RETURNS float64 {
+        float64 w = .hi - .lo
+        RETURN ((w * w) / 12.0)
+    }
+    /// Draws n variates from r's uniform(a, b), each in [a, b).
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector out := CREATE(n)
+        int32 i = 0
+        WHILE i < n DO {
+            out->set(i, r->uniform(.lo, .hi))
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

@@ -1,0 +1,125 @@
+// Decomposition.ev — orthogonalization + PCA, the unsupervised layer over
+// AdvancedMath's qr/svd. orthogonalize is the shared primitive the build-spec
+// says to "write once" (stepwise and pcr both build on it).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+NAMESPACE Decomposition {
+    /// Copies a Matrix into a raw float64[,] for the linalg calls.
+    ///
+    /// Cost:    O(n·p).
+    /// Fails:   never.
+    METHOD toFloat(REFERENCE AdvancedMath::Matrix x) RETURNS float64[,] {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        float64[n, p] out
+        int64 i = 0
+        WHILE i < n DO {
+            int64 j = 0
+            WHILE j < p DO {
+                out[i, j] = x->get(i, j)
+                j = j + 1
+            }
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// Returns the economy QR factorization x = Q·R: Q (n × min(n,p), orthonormal
+    /// columns) and R (min(n,p) × p, upper-trapezoidal — triangular when n ≥ p).
+    ///
+    /// Cost:    one LinearAlgebra.qr (two dgeqrf and two dorgqr calls).
+    /// Fails:   PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD orthogonalize(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Matrix q, AdvancedMath::Matrix r) {
+        float64[,] xd := toFloat(x)
+        float64[,] qf, float64[,] rf := AdvancedMath::LinearAlgebra.qr(xd)
+        q := CREATE(qf)
+        r := CREATE(rf)
+        RETURN (q, r)
+    }
+
+    /// Runs PCA via the SVD of the column-centered data (AdvancedMath.svdFull).
+    ///
+    /// Expects: 1 ≤ k ≤ min(n, p).
+    /// Returns: the first k components' scores (n×k), loadings (p×k), and per-component
+    ///          explained-variance ratios, or a STATUS.
+    /// Cost:    one svdFull (two dgesdd calls), plus O(n·p) to center.
+    /// Fails:   STATUS FAILURE when k is outside [1, min(n, p)], x has zero total variance
+    ///          (every column constant, so no ratio is defined), or the SVD does not
+    ///          converge;
+    ///          PANIC LinearAlgebraError when an extent exceeds the BLAS/LAPACK int32 range.
+    METHOD pca(REFERENCE AdvancedMath::Matrix x, int32 k) RETURNS (PCAResult result | STATUS st) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        int64 minmn = n
+        IF p < n THEN {
+            minmn = p
+        }
+        IF (k < 1) OR (k > minmn) THEN {
+            st = FAILURE("pca: require 1 <= k <= min(n, p)")
+            RETURN (st)
+        }
+        // column-centered data
+        float64[n, p] xc
+        int64 j0 = 0
+        WHILE j0 < p DO {
+            float64 mean = 0.0
+            int64 i0 = 0
+            WHILE i0 < n DO {
+                mean = mean + x->get(i0, j0)
+                i0 = i0 + 1
+            }
+            mean = mean / (n INTO float64)
+            int64 i1 = 0
+            WHILE i1 < n DO {
+                xc[i1, j0] = x->get(i1, j0) - mean
+                i1 = i1 + 1
+            }
+            j0 = j0 + 1
+        }
+        IF AdvancedMath::LinearAlgebra.svdFull(xc) THEN {
+            AdvancedMath::SvdResult sv := $=
+            float64[,] u := sv->leftVectors()
+            float64[] s := sv->singularValues()
+            float64[,] vt := sv->rightVectorsTransposed()
+            float64 total = 0.0
+            int64 ti = 0
+            WHILE ti < minmn DO {
+                total = total + (s[ti] * s[ti])
+                ti = ti + 1
+            }
+            IF total == 0.0 THEN {
+                st = FAILURE("pca: X has zero total variance")
+                RETURN (st)
+            }
+            float64[n, k] scores
+            float64[p, k] loadings
+            float64[k, 1] explained
+            int32 c = 0
+            WHILE c < k DO {
+                int64 ri = 0
+                WHILE ri < n DO {
+                    scores[ri, c] = u[ri, c] * s[c]
+                    ri = ri + 1
+                }
+                int64 rp = 0
+                WHILE rp < p DO {
+                    loadings[rp, c] = vt[c, rp]
+                    rp = rp + 1
+                }
+                explained[c, 0] = (s[c] * s[c]) / total
+                c = c + 1
+            }
+            PCAResult res := CREATE(scores, loadings, explained)
+            result := res
+            RETURN (result)
+        }
+        ELSE {
+            st = FAILURE("pca: SVD did not converge")
+            RETURN (st)
+        }
+    }
+}

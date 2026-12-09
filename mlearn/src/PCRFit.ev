@@ -1,0 +1,110 @@
+// PCRFit.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// PCRFit.ev — a principal-component-regression fit: y regressed on the first m
+// PCA scores of X. Stores the column means, the loadings (p×m), the fitted
+// PC-space coefficients (intercept + m slopes), and the training residuals.
+// predict centers a new X, projects it onto the loadings, and applies the
+// PC-space coefficients; coefficients() maps those back to the original p+1
+// space (intercept + one slope per original feature).
+MODULE mlearn
+
+CLASS PCRFit IMPLEMENTS Fitted {
+    // The training column means.
+    PRIVATE float64[,] means      // 1 × p
+    // The PCA loadings the scores were projected through.
+    PRIVATE float64[,] loadings   // p × m
+    // The PC-space coefficients, intercept first.
+    PRIVATE float64[,] pcCoef     // (m+1) × 1  [intercept, slope_1..slope_m]
+    // The training residuals.
+    PRIVATE float64[,] residData  // n × 1
+
+    /// Creates a fit over deep copies of the means, loadings, PC coefficients and residuals.
+    INIT(REFERENCE float64[,] mn, REFERENCE float64[,] ld, REFERENCE float64[,] pc, REFERENCE float64[,] rd) {
+        .means := DUPLICATE mn
+        .loadings := DUPLICATE ld
+        .pcCoef := DUPLICATE pc
+        .residData := DUPLICATE rd
+    }
+
+    /// Predicts y for each row of x: centers it, projects it onto the loadings, and
+    /// applies the PC-space coefficients.
+    ///
+    /// Expects: x has the p training columns.
+    /// Returns: a Vector of x->rows() predictions, or a STATUS.
+    /// Cost:    O(n·m·p).
+    /// Fails:   STATUS FAILURE when x->columns() differs from the p the model was fitted on.
+    METHOD predict(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Vector result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        int64 m = .loadings->dim(1)
+        // The training width is the means row's length (one mean per fitted column).
+        int64 fitted = .means->dim(1)
+        IF p != fitted THEN {
+            s = FAILURE(("PCRFit.predict: x has $1 columns, the model was fitted on $2")->format(p, fitted))
+            RETURN (s)
+        }
+        result := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            float64 pred = .pcCoef[0, 0]
+            int64 c = 0
+            WHILE c < m DO {
+                float64 score = 0.0
+                int64 j = 0
+                WHILE j < p DO {
+                    score = score + ((x->get(i, j) - .means[0, j]) * .loadings[j, c])
+                    j = j + 1
+                }
+                pred = pred + (score * .pcCoef[c + 1, 0])
+                c = c + 1
+            }
+            result->set(i, pred)
+            i = i + 1
+        }
+        RETURN (result)
+    }
+
+    /// Coefficients mapped back to the original feature space: p+1 values, the intercept
+    /// first. slopeⱼ = Σ_c loadingⱼ,c · pcSlope_c; the intercept absorbs the centering.
+    ///
+    /// Cost:    O(p·m).
+    /// Fails:   never.
+    METHOD coefficients() RETURNS AdvancedMath::Vector {
+        int64 p = .loadings->dim(0)
+        int64 m = .loadings->dim(1)
+        AdvancedMath::Vector out := CREATE(p + 1)
+        float64 intercept = .pcCoef[0, 0]
+        int64 j = 0
+        WHILE j < p DO {
+            float64 slope = 0.0
+            int64 c = 0
+            WHILE c < m DO {
+                slope = slope + (.loadings[j, c] * .pcCoef[c + 1, 0])
+                c = c + 1
+            }
+            out->set(j + 1, slope)
+            intercept = intercept - (.means[0, j] * slope)
+            j = j + 1
+        }
+        out->set(0, intercept)
+        RETURN (out)
+    }
+
+    /// The n training residuals y − ŷ.
+    ///
+    /// Fails:   never.
+    METHOD residuals() RETURNS AdvancedMath::Vector {
+        int64 n = .residData->dim(0)
+        AdvancedMath::Vector out := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            out->set(i, .residData[i, 0])
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

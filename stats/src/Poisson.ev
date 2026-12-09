@@ -1,0 +1,127 @@
+// Poisson.ev — the number of events in a fixed interval with mean rate λ. pmf via
+// the log-gamma factorial; cdf via the regularized upper incomplete gamma,
+// F(k) = Q(k+1, λ).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS Poisson IMPLEMENTS Distribution {
+    // The rate λ (also the mean and the variance), > 0.
+    PRIVATE float64 rate
+
+    /// Creates Poisson(λ).
+    ///
+    /// Fails:   PANIC MathError when lambda is NaN, infinite, or <= 0.
+    INIT(float64 lambda) {
+        IF (NOT Math.isFinite(lambda)) OR (lambda <= 0.0) THEN {
+            PANIC MathError("Poisson: rate must be finite and positive")
+        }
+        .rate = lambda
+    }
+
+    /// The Poisson mass λ^k·e^(−λ)/k! at an integral x = k ≥ 0, in log space via
+    /// logGamma; 0 at any other x (a fraction included).
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        IF (x != Math.floor(x)) OR (x < 0.0) THEN {
+            RETURN (0.0)
+        }
+        float64 kf = x
+        float64 logp = (kf * AdvancedMath::SpecialFunctions.naturalLog(.rate)) - .rate - AdvancedMath::SpecialFunctions.logGamma(kf + 1.0)
+        RETURN (AdvancedMath::SpecialFunctions.exponential(logp))
+    }
+    /// The Poisson CDF at k = ⌊x⌋ via the regularized upper incomplete gamma,
+    /// F(k) = Q(k+1, λ); 0 for k < 0.
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf
+    ///          rule); the 300-iteration estimate if the series or fraction has not
+    ///          converged.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        float64 kf = Math.floor(x)
+        IF kf < 0.0 THEN {
+            RETURN (0.0)
+        }
+        RETURN (AdvancedMath::SpecialFunctions.regularizedGammaQ(kf + 1.0, .rate))
+    }
+    /// The Poisson quantile: the smallest k with cdf(k) ≥ p, by linear search from 0.
+    ///
+    /// Cost:    O(k) cdf evaluations — about λ for a central p — each up to 300 iterations.
+    /// Fails:   PANIC MathError when p is NaN or outside [0, 1).
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p < 0.0) OR (p >= 1.0) THEN {
+            PANIC MathError("Poisson.quantile: p must be in [0, 1)")
+        }
+        int64 k = 0
+        boolean found = FALSE
+        WHILE NOT found DO {
+            float64 kf = k INTO float64
+            IF cdf(kf) >= p THEN {
+                found = TRUE
+            }
+            ELSE {
+                k = k + 1
+            }
+        }
+        RETURN (k INTO float64)
+    }
+    /// The mean λ.
+    ///
+    /// Fails:   never.
+    METHOD mean() RETURNS float64 {
+        RETURN (.rate)
+    }
+    /// The variance λ.
+    ///
+    /// Fails:   never.
+    METHOD variance() RETURNS float64 {
+        RETURN (.rate)
+    }
+    /// Draws n variates by Knuth's method in log space: count the exponential gaps
+    /// −ln U whose running sum stays below λ.
+    ///
+    /// The same event as Knuth's "multiply uniforms until the product drops to e^(−λ)",
+    /// with the product's logarithm summed instead, so a large λ (where e^(−λ)
+    /// underflows to 0) draws correctly.
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n · λ) expected.
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector out := CREATE(n)
+        int32 i = 0
+        WHILE i < n DO {
+            int64 k = 0
+            // A uniform of 0 gives a gap of +Inf and ends the draw — the product
+            // reaching 0 in Knuth's form.
+            float64 s = 0.0 - AdvancedMath::SpecialFunctions.naturalLog(r->uniform())
+            WHILE s < .rate DO {
+                k = k + 1
+                s = s - AdvancedMath::SpecialFunctions.naturalLog(r->uniform())
+            }
+            out->set(i, k INTO float64)
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

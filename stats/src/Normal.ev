@@ -1,0 +1,104 @@
+// Normal.ev — the Gaussian distribution N(μ, σ). cdf via erf, quantile via the
+// Acklam inverse-Normal, sampling via the Rng's Box–Muller standardNormal — all
+// from AdvancedMath (SpecialFunctions / Rng), so this stays pure distribution
+// logic.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE stats
+
+CLASS Normal IMPLEMENTS Distribution {
+    // The mean μ.
+    PRIVATE float64 mu
+    // The standard deviation σ, > 0.
+    PRIVATE float64 sigma
+
+    /// Creates N(mean, stddev²).
+    ///
+    /// Fails:   PANIC MathError when mean is NaN or infinite, or stddev is NaN, infinite,
+    ///          or <= 0.
+    INIT(float64 mean, float64 stddev) {
+        IF NOT Math.isFinite(mean) THEN {
+            PANIC MathError("Normal: mean must be finite")
+        }
+        IF (NOT Math.isFinite(stddev)) OR (stddev <= 0.0) THEN {
+            PANIC MathError("Normal: stddev must be finite and positive")
+        }
+        .mu = mean
+        .sigma = stddev
+    }
+
+    /// The Normal density (1 / (σ√(2π))) · exp(−½ z²), z = (x−μ)/σ.
+    ///
+    /// Returns: NaN for a NaN x, 0 for ±Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD pdfOrPmf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            RETURN (0.0)
+        }
+        float64 z = (x - .mu) / .sigma
+        float64 norm = .sigma * AdvancedMath::LinearAlgebra.squareRoot(2.0 * Math.PI)
+        RETURN (AdvancedMath::SpecialFunctions.exponential((0.0 - 0.5) * z * z) / norm)
+    }
+
+    /// The Normal CDF via the error function: ½(1 + erf((x−μ)/(σ√2))).
+    ///
+    /// Returns: NaN for a NaN x, 0 at −Inf and 1 at +Inf (the Distribution NaN/Inf rule).
+    /// Fails:   never.
+    METHOD cdf(float64 x) RETURNS float64 {
+        IF Math.isNaN(x) THEN {
+            RETURN (x)
+        }
+        IF NOT Math.isFinite(x) THEN {
+            IF x > 0.0 THEN {
+                RETURN (1.0)
+            }
+            RETURN (0.0)
+        }
+        float64 z = (x - .mu) / (.sigma * AdvancedMath::LinearAlgebra.squareRoot(2.0))
+        RETURN (0.5 * (1.0 + AdvancedMath::SpecialFunctions.erf(z)))
+    }
+
+    /// The Normal quantile μ + σ·Φ⁻¹(p), Φ⁻¹ by Acklam's approximation
+    /// (|relative error| < 1.2e-9).
+    ///
+    /// Fails:   PANIC MathError when p is NaN or outside the open interval (0, 1).
+    METHOD quantile(float64 p) RETURNS float64 {
+        IF Math.isNaN(p) OR (p <= 0.0) OR (p >= 1.0) THEN {
+            PANIC MathError("Normal.quantile: p must be in (0, 1)")
+        }
+        RETURN (.mu + .sigma * AdvancedMath::SpecialFunctions.normalQuantile(p))
+    }
+
+    /// The mean μ.
+    ///
+    /// Fails:   never.
+    METHOD mean() RETURNS float64 {
+        RETURN (.mu)
+    }
+    /// The variance σ².
+    ///
+    /// Fails:   never.
+    METHOD variance() RETURNS float64 {
+        RETURN (.sigma * .sigma)
+    }
+
+    /// Draws n Normal variates as μ + σ·Z, Z from r's Box–Muller standardNormal.
+    ///
+    /// Returns: an empty vector when n <= 0.
+    /// Cost:    O(n); two uniforms per draw.
+    /// Fails:   never.
+    METHOD sample(MUTABLE REFERENCE AdvancedMath::Rng r, int32 n) RETURNS AdvancedMath::Vector {
+        AdvancedMath::Vector out := CREATE(n)
+        int32 i = 0
+        WHILE i < n DO {
+            out->set(i, .mu + .sigma * r->standardNormal())
+            i = i + 1
+        }
+        RETURN (out)
+    }
+}

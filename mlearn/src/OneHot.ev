@@ -1,0 +1,158 @@
+// OneHot.ev — one-hot encode integer-coded categorical columns. fit learns the
+// number of categories per column (max code + 1, codes 0..K−1, validated); apply
+// expands each input column into K indicator columns, an unseen code (≥ K) into an
+// all-zero block. Output width = Σ Kⱼ.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+CLASS OneHot IMPLEMENTS Transform {
+    // The category count per input column (max code + 1); a 1 × 1 placeholder until fit.
+    PRIVATE float64[,] catCounts   // 1 × p (categories per input column)
+    // Whether fit has run.
+    PRIVATE boolean fitted
+
+    /// Creates an unfitted encoder.
+    INIT() {
+        float64[1, 1] placeholder
+        .catCounts := placeholder
+        .fitted = FALSE
+    }
+
+    /// State-copy constructor (used by clone).
+    INIT(REFERENCE float64[,] cc, boolean f) {
+        .catCounts := DUPLICATE cc
+        .fitted = f
+    }
+
+    /// Learns each column's category count as its largest code + 1.
+    ///
+    /// Expects: integer codes 0..K−1 in each column.
+    /// Returns: SUCCESS, or a FAILURE.
+    /// Cost:    O(n·p).
+    /// Fails:   STATUS FAILURE when a value is NaN, infinite, fractional, negative or above
+    ///          2147483646 (so K = max + 1 fits int32), or when the encoded width ΣKⱼ
+    ///          exceeds 2147483647.
+    MODIFY METHOD fit(REFERENCE AdvancedMath::Matrix x) RETURNS STATUS {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        float64[1, p] cc
+        float64 totalWidth = 0.0
+        int64 j = 0
+        WHILE j < p DO {
+            float64 maxv = 0.0
+            int64 i = 0
+            WHILE i < n DO {
+                float64 v = x->get(i, j)
+                IF (NOT isCode(v)) OR (v > 2147483646.0) THEN {
+                    RETURN (FAILURE(("OneHot: column $1 holds $2; codes must be integers in [0, 2147483646]")->format(j, v)))
+                }
+                IF v > maxv THEN {
+                    maxv = v
+                }
+                i = i + 1
+            }
+            cc[0, j] = maxv + 1.0
+            totalWidth = totalWidth + cc[0, j]
+            j = j + 1
+        }
+        // apply sums the counts in an int32, and a Matrix this wide is never sensible.
+        IF totalWidth > 2147483647.0 THEN {
+            RETURN (FAILURE("OneHot: the encoded width (the sum of category counts) exceeds 2147483647"))
+        }
+        .catCounts := cc
+        .fitted = TRUE
+        RETURN (SUCCESS)
+    }
+
+    /// Whether v can be a category code: finite, integral and non-negative.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD isCode(float64 v) RETURNS boolean {
+        RETURN (Math.isFinite(v) AND (v == Math.floor(v)) AND (v >= 0.0))
+    }
+
+    /// The category count of input column j, as an int32.
+    ///
+    /// Fails:   never. fit admits only counts in [1, 2147483647]; the UNREACHABLE! guards
+    ///          that invariant.
+    PRIVATE METHOD countAt(int64 j) RETURNS int32 {
+        float64 v = .catCounts[0, j]
+        int32 c = 0
+        IF v AS int32 THEN {
+            c = $RETURNED
+        }
+        ELSE {
+            UNREACHABLE! => "category count fits int32"
+        }
+        RETURN (c)
+    }
+
+    /// Expands each input column into its K indicator columns. A valid code the fit
+    /// never saw (one ≥ that column's K) is an unseen category: the column's block is
+    /// all zeros.
+    ///
+    /// Expects: x has the columns fit saw, holding integer codes.
+    /// Returns: an n × ΣKⱼ matrix, or a STATUS.
+    /// Cost:    O(n·p) plus the zero-filled output.
+    /// Fails:   STATUS FAILURE when called before fit, when x->columns() differs from the
+    ///          width fit saw, or when a code is NaN, infinite, fractional, negative or
+    ///          above 2147483647.
+    METHOD apply(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Matrix result | STATUS s) {
+        IF NOT .fitted THEN {
+            s = FAILURE("OneHot: apply called before fit")
+                    RETURN (s)
+        }
+        int64 n = x->rows()
+        int64 p = x->columns()
+        int64 fittedWidth = .catCounts->dim(1)
+        IF p != fittedWidth THEN {
+            s = FAILURE(("OneHot.apply: x has $1 columns, fit saw $2")->format(p, fittedWidth))
+            RETURN (s)
+        }
+        int32 totalCols = 0
+        int64 j0 = 0
+        WHILE j0 < p DO {
+            totalCols = totalCols + countAt(j0)
+            j0 = j0 + 1
+        }
+        result := CREATE(n, totalCols)
+        int64 i = 0
+        WHILE i < n DO {
+            int32 outCol = 0
+            int64 j = 0
+            WHILE j < p DO {
+                int32 cnt = countAt(j)
+                float64 xv = x->get(i, j)
+                IF (NOT isCode(xv)) OR (xv > 2147483647.0) THEN {
+                    s = FAILURE(("OneHot.apply: column $1 holds $2; codes must be integers in [0, 2147483647]")->format(j, xv))
+                    RETURN (s)
+                }
+                int32 cat = 0
+                IF (xv AS int32) THEN {
+                    cat = $RETURNED
+                }
+                ELSE {
+                    // Unreachable: the check above admits only integers in int32's range.
+                    UNREACHABLE! => "category code fits int32"
+                }
+                IF cat < cnt THEN {
+                    result->set(i, outCol + cat, 1.0)
+                }
+                outCol = outCol + cnt
+                j = j + 1
+            }
+            i = i + 1
+        }
+        RETURN (result)
+    }
+
+    /// Deep copy (for Pipeline's Array[Transform]).
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS OneHot {
+        RETURN (CREATE(.catCounts, .fitted))
+    }
+}

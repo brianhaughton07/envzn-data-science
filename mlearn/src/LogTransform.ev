@@ -1,0 +1,54 @@
+// LogTransform.ev — the natural-log transform, element-wise. Stateless (fit is a
+// no-op). Mandatory for the lognormal sqft/income features. Inputs must be finite and > 0.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mlearn
+
+CLASS LogTransform IMPLEMENTS Transform {
+    /// Creates the (stateless) log transform.
+    INIT() { }
+
+    /// Does nothing: the transform is stateless.
+    ///
+    /// Returns: SUCCESS.
+    /// Fails:   never.
+    MODIFY METHOD fit(REFERENCE AdvancedMath::Matrix x) RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    /// Replaces every element with its natural log.
+    ///
+    /// Returns: the n × p matrix of logs, or a STATUS.
+    /// Cost:    O(n·p).
+    /// Fails:   STATUS FAILURE when any element is <= 0, NaN or infinite.
+    METHOD apply(REFERENCE AdvancedMath::Matrix x) RETURNS (AdvancedMath::Matrix result | STATUS s) {
+        int64 n = x->rows()
+        int64 p = x->columns()
+        result := CREATE(n, p)
+        int64 i = 0
+        WHILE i < n DO {
+            int64 j = 0
+            WHILE j < p DO {
+                float64 v = x->get(i, j)
+                // Written so a NaN fails too: every comparison with NaN is false.
+                IF (NOT Math.isFinite(v)) OR (v <= 0.0) THEN {
+                    s = FAILURE("LogTransform: inputs must be positive and finite")
+                    RETURN (s)
+                }
+                result->set(i, j, AdvancedMath::SpecialFunctions.naturalLog(v))
+                j = j + 1
+            }
+            i = i + 1
+        }
+        RETURN (result)
+    }
+
+    /// Deep copy (for Pipeline's Array[Transform]). Stateless — reconstructs.
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS LogTransform {
+        RETURN (CREATE())
+    }
+}

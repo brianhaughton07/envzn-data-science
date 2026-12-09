@@ -1,0 +1,35 @@
+// PcrModel.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// PcrModel.ev — the unfitted `pcr` estimator. See interfaces.ev (INTERFACE Model).
+MODULE mlearn
+
+/// Principal-component regression on the first `components` PCA scores.
+CLASS PcrModel IMPLEMENTS Model {
+    // The number m of leading principal components regressed on.
+    PRIVATE int32 components
+
+    /// Creates a principal-component-regression estimator on the first `components` scores.
+    ///
+    /// Expects: 1 <= components <= min(n, p) of the training x (checked at fit, not here).
+    INIT(int32 components) {
+        .components = components
+    }
+
+    /// Fits by Models.pcr.
+    ///
+    /// Returns: a PCRFit, or a STATUS.
+    /// Fails:   STATUS FAILURE when y's length differs from x's rows, components is outside
+    ///          [1, min(n, p)], or an SVD does not converge.
+    METHOD fit(REFERENCE AdvancedMath::Matrix x, REFERENCE AdvancedMath::Vector y) RETURNS (Fitted result | STATUS s) {
+        IF Models.pcr(x, y, .components) THEN { result := $= }
+        ELSE {
+            s = FAILURE($!)
+            RETURN (s)
+        }
+        RETURN (result)
+    }
+}

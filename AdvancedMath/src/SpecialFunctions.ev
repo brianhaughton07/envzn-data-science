@@ -1,0 +1,347 @@
+// SpecialFunctions.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// SpecialFunctions.ev — the special-function layer the `stats` module builds its
+// distributions on: error function, log-gamma, the regularized incomplete gamma
+// and beta functions, and the inverse Normal CDF. Per the numeric-stack
+// architecture, AdvancedMath is the sole FFI chokepoint, so the libm-backed
+// pieces (erf/erfc/lgamma via <cmath>) are bound here and the pieces libm does
+// NOT provide (regularized incomplete gamma/beta, inverse-erf) are implemented
+// in pure Envzn — standard Numerical-Recipes algorithms — so `stats` stays a
+// clean pure-Envzn consumer.
+//
+// Domain note: every caller here passes distribution parameters, so gamma/beta
+// arguments are > 0. `lgamma` returns log|Γ| and Γ > 0 for x > 0, so its global
+// `signgam` (sign) is always + and never read — do not feed these negatives.
+MODULE AdvancedMath
+
+FOREIGN BIND erf(float64 x) RETURNS float64
+FOREIGN BIND erfc(float64 x) RETURNS float64
+FOREIGN BIND lgamma(float64 x) RETURNS float64
+FOREIGN BIND log(float64 x) RETURNS float64
+FOREIGN BIND exp(float64 x) RETURNS float64
+
+NAMESPACE SpecialFunctions {
+    /// The error function erf(x), via libm.
+    ///
+    /// Fails:   never.
+    METHOD erf(float64 x) RETURNS float64 {
+        float64 erfValue = FOREIGN::erf(x)
+        RETURN (erfValue)
+    }
+    /// The complementary error function erfc(x) = 1 − erf(x), via libm (accurate
+    /// in the tails).
+    ///
+    /// Fails:   never.
+    METHOD erfc(float64 x) RETURNS float64 {
+        float64 erfcValue = FOREIGN::erfc(x)
+        RETURN (erfcValue)
+    }
+    /// The natural log of the gamma function, log Γ(x), via libm `lgamma`.
+    ///
+    /// Expects: x > 0 (unchecked).
+    /// Returns: libm's log|Γ(x)| outside that domain, +Inf at zero and the
+    ///          negative integers.
+    /// Fails:   never.
+    METHOD logGamma(float64 x) RETURNS float64 {
+        float64 logGamma = FOREIGN::lgamma(x)
+        RETURN (logGamma)
+    }
+    /// e^x, via libm (total; the non-fallible companion the distribution pdfs want).
+    ///
+    /// Returns: +Inf when e^x overflows.
+    /// Fails:   never.
+    METHOD exponential(float64 x) RETURNS float64 {
+        float64 exponential = FOREIGN::exp(x)
+        RETURN (exponential)
+    }
+    /// The natural log of x, via libm (total — no fallible STATUS, unlike the
+    /// kernel's `Math.loge`).
+    ///
+    /// Expects: x > 0 (unchecked).
+    /// Returns: −Inf for x = 0 and NaN for x < 0.
+    /// Fails:   never.
+    METHOD naturalLog(float64 x) RETURNS float64 {
+        float64 logarithm = FOREIGN::log(x)
+        RETURN (logarithm)
+    }
+    /// The log of the beta function, log B(a, b) = logΓ(a) + logΓ(b) − logΓ(a+b).
+    ///
+    /// Expects: a > 0 and b > 0 (unchecked).
+    /// Fails:   never.
+    METHOD logBeta(float64 a, float64 b) RETURNS float64 {
+        float64 logGammaA = FOREIGN::lgamma(a)
+        float64 logGammaB = FOREIGN::lgamma(b)
+        float64 logGammaSum = FOREIGN::lgamma(a + b)
+        RETURN (logGammaA + logGammaB - logGammaSum)
+    }
+
+    /// The regularized lower incomplete gamma P(a, x) = γ(a,x)/Γ(a).
+    ///
+    /// Series for x < a+1, else 1 − (continued-fraction Q). χ²(ν).cdf = P(ν/2, x/2).
+    ///
+    /// Returns: the 300-iteration estimate if the series or fraction has not
+    ///          converged by then; non-convergence is not reported.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   PANIC MathError when x < 0 or a <= 0.
+    METHOD regularizedGammaP(float64 a, float64 x) RETURNS float64 {
+        IF (x < 0.0) OR (a <= 0.0) THEN {
+            PANIC MathError("regularizedGammaP: require x >= 0 and a > 0")
+        }
+        IF x == 0.0 THEN {
+            RETURN (0.0)
+        }
+        IF x < (a + 1.0) THEN {
+            RETURN (gammaSeriesP(a, x))
+        }
+        RETURN (1.0 - gammaContFracQ(a, x))
+    }
+
+    /// The regularized upper incomplete gamma Q(a, x) = 1 − P(a, x).
+    ///
+    /// Series for x < a+1, else the continued fraction.
+    ///
+    /// Returns: the 300-iteration estimate if the series or fraction has not
+    ///          converged by then; non-convergence is not reported.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   PANIC MathError when x < 0 or a <= 0.
+    METHOD regularizedGammaQ(float64 a, float64 x) RETURNS float64 {
+        IF (x < 0.0) OR (a <= 0.0) THEN {
+            PANIC MathError("regularizedGammaQ: require x >= 0 and a > 0")
+        }
+        IF x == 0.0 THEN {
+            RETURN (1.0)
+        }
+        IF x < (a + 1.0) THEN {
+            RETURN (1.0 - gammaSeriesP(a, x))
+        }
+        RETURN (gammaContFracQ(a, x))
+    }
+
+    /// The series evaluation of P(a, x) (converges fast for x < a+1).
+    ///
+    /// Expects: a > 0 and x >= 0 (unchecked; regularizedGammaP checks them).
+    /// Returns: the 300-iteration estimate if not yet converged.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   never.
+    METHOD gammaSeriesP(float64 a, float64 x) RETURNS float64 {
+        float64 gln = FOREIGN::lgamma(a)
+        float64 ap = a
+        float64 sum = 1.0 / a
+        float64 del = sum
+        float64 adel = 0.0
+        float64 asum = 0.0
+        int32 n = 0
+        boolean converged = FALSE
+        WHILE (n < 300) AND (NOT converged) DO {
+            ap = ap + 1.0
+            del = del * x / ap
+            sum = sum + del
+            adel = del
+            IF adel < 0.0 THEN { adel = 0.0 - adel }
+            asum = sum
+            IF asum < 0.0 THEN { asum = 0.0 - asum }
+            IF adel < (asum * 0.000000000001) THEN { converged = TRUE }
+            n = n + 1
+        }
+        float64 lnResult = (0.0 - x) + (a * FOREIGN::log(x)) - gln
+        float64 exponential = FOREIGN::exp(lnResult)
+        RETURN (sum * exponential)
+    }
+
+    /// The modified-Lentz continued fraction for Q(a, x) (for x ≥ a+1).
+    ///
+    /// Expects: a > 0 and x > 0 (unchecked; regularizedGammaQ checks them).
+    /// Returns: the 300-iteration estimate if not yet converged.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   never.
+    METHOD gammaContFracQ(float64 a, float64 x) RETURNS float64 {
+        float64 fpmin = tiny()
+        float64 gln = FOREIGN::lgamma(a)
+        float64 b = x + 1.0 - a
+        float64 c = 1.0 / fpmin
+        float64 d = 1.0 / b
+        float64 h = d
+        float64 an = 0.0
+        float64 del = 0.0
+        float64 mag = 0.0
+        float64 fi = 0.0
+        int32 i = 0
+        boolean converged = FALSE
+        WHILE (i < 300) AND (NOT converged) DO {
+            i = i + 1
+            fi = i INTO float64
+            an = (0.0 - fi) * (fi - a)
+            b = b + 2.0
+            d = an * d + b
+            mag = d
+            IF mag < 0.0 THEN { mag = 0.0 - mag }
+            IF mag < fpmin THEN { d = fpmin }
+            c = b + an / c
+            mag = c
+            IF mag < 0.0 THEN { mag = 0.0 - mag }
+            IF mag < fpmin THEN { c = fpmin }
+            d = 1.0 / d
+            del = d * c
+            h = h * del
+            mag = del - 1.0
+            IF mag < 0.0 THEN { mag = 0.0 - mag }
+            IF mag < 0.000000000001 THEN { converged = TRUE }
+        }
+        float64 lnResult = (0.0 - x) + (a * FOREIGN::log(x)) - gln
+        float64 exponential = FOREIGN::exp(lnResult)
+        RETURN (exponential * h)
+    }
+
+    /// The regularized incomplete beta I_x(a, b). Student-t and F CDFs reduce to this.
+    ///
+    /// Expects: a > 0 and b > 0 (unchecked).
+    /// Returns: the 300-iteration estimate if the continued fraction has not
+    ///          converged by then; non-convergence is not reported.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   PANIC MathError when x is outside 0 ... 1.
+    METHOD regularizedBetaI(float64 x, float64 a, float64 b) RETURNS float64 {
+        IF (x < 0.0) OR (x > 1.0) THEN {
+            PANIC MathError("regularizedBetaI: require 0 <= x <= 1")
+        }
+        IF x == 0.0 THEN {
+            RETURN (0.0)
+        }
+        IF x == 1.0 THEN {
+            RETURN (1.0)
+        }
+        float64 lnbt = FOREIGN::lgamma(a + b) - FOREIGN::lgamma(a) - FOREIGN::lgamma(b) + (a * FOREIGN::log(x)) + (b * FOREIGN::log(1.0 - x))
+        float64 bt = FOREIGN::exp(lnbt)
+        IF x < ((a + 1.0) / (a + b + 2.0)) THEN {
+            RETURN (bt * betaContFrac(x, a, b) / a)
+        }
+        RETURN (1.0 - (bt * betaContFrac(1.0 - x, b, a) / b))
+    }
+
+    /// The modified-Lentz continued fraction for the incomplete beta.
+    ///
+    /// Expects: 0 < x < 1, a > 0 and b > 0 (unchecked; regularizedBetaI checks x).
+    /// Returns: the 300-iteration estimate if not yet converged.
+    /// Cost:    at most 300 iterations.
+    /// Fails:   never.
+    METHOD betaContFrac(float64 x, float64 a, float64 b) RETURNS float64 {
+        float64 fpmin = tiny()
+        float64 qab = a + b
+        float64 qap = a + 1.0
+        float64 qam = a - 1.0
+        float64 c = 1.0
+        float64 d = 1.0 - (qab * x / qap)
+        float64 mag = d
+        IF mag < 0.0 THEN { mag = 0.0 - mag }
+        IF mag < fpmin THEN { d = fpmin }
+        d = 1.0 / d
+        float64 h = d
+        float64 m2 = 0.0
+        float64 mf = 0.0
+        float64 aa = 0.0
+        float64 del = 0.0
+        int32 m = 0
+        boolean converged = FALSE
+        WHILE (m < 300) AND (NOT converged) DO {
+            m = m + 1
+            mf = m INTO float64
+            m2 = mf * 2.0
+            aa = mf * (b - mf) * x / ((qam + m2) * (a + m2))
+            d = 1.0 + aa * d
+            mag = d
+            IF mag < 0.0 THEN { mag = 0.0 - mag }
+            IF mag < fpmin THEN { d = fpmin }
+            c = 1.0 + aa / c
+            mag = c
+            IF mag < 0.0 THEN { mag = 0.0 - mag }
+            IF mag < fpmin THEN { c = fpmin }
+            d = 1.0 / d
+            h = h * d * c
+            aa = (0.0 - (a + mf)) * (qab + mf) * x / ((a + m2) * (qap + m2))
+            d = 1.0 + aa * d
+            mag = d
+            IF mag < 0.0 THEN { mag = 0.0 - mag }
+            IF mag < fpmin THEN { d = fpmin }
+            c = 1.0 + aa / c
+            mag = c
+            IF mag < 0.0 THEN { mag = 0.0 - mag }
+            IF mag < fpmin THEN { c = fpmin }
+            d = 1.0 / d
+            del = d * c
+            h = h * del
+            mag = del - 1.0
+            IF mag < 0.0 THEN { mag = 0.0 - mag }
+            IF mag < 0.000000000001 THEN { converged = TRUE }
+        }
+        RETURN (h)
+    }
+
+    /// The inverse standard-Normal CDF (quantile) of p, via Acklam's rational
+    /// approximation — |relative error| < 1.2e-9 over p ∈ (0,1). Used for z
+    /// critical values.
+    ///
+    /// Returns: NaN when p is NaN.
+    /// Fails:   PANIC MathError when p is outside the open interval (0, 1).
+    METHOD normalQuantile(float64 p) RETURNS float64 {
+        IF (p <= 0.0) OR (p >= 1.0) THEN {
+            PANIC MathError("normalQuantile: p must be in (0, 1)")
+        }
+        float64 a1 = 0.0 - 39.69683028665376
+        float64 a2 = 220.9460984245205
+        float64 a3 = 0.0 - 275.9285104469687
+        float64 a4 = 138.357751867269
+        float64 a5 = 0.0 - 30.66479806614716
+        float64 a6 = 2.506628277459239
+        float64 b1 = 0.0 - 54.47609879822406
+        float64 b2 = 161.5858368580409
+        float64 b3 = 0.0 - 155.6989798598866
+        float64 b4 = 66.80131188771972
+        float64 b5 = 0.0 - 13.28068155288572
+        float64 c1 = 0.0 - 0.007784894002430293
+        float64 c2 = 0.0 - 0.3223964580411365
+        float64 c3 = 0.0 - 2.400758277161838
+        float64 c4 = 0.0 - 2.549732539343734
+        float64 c5 = 4.374664141464968
+        float64 c6 = 2.938163982698783
+        float64 d1 = 0.007784695709041462
+        float64 d2 = 0.3224671290700398
+        float64 d3 = 2.445134137142996
+        float64 d4 = 3.754408661907416
+        float64 plow = 0.02425
+        float64 phigh = 0.97575
+        float64 result = 0.0
+        IF p < plow THEN {
+            float64 q = LinearAlgebra.squareRoot((0.0 - 2.0) * FOREIGN::log(p))
+            result = (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0)
+        }
+        ELSE IF p <= phigh THEN {
+            float64 q = p - 0.5
+            float64 rr = q * q
+            result = (((((a1 * rr + a2) * rr + a3) * rr + a4) * rr + a5) * rr + a6) * q / (((((b1 * rr + b2) * rr + b3) * rr + b4) * rr + b5) * rr + 1.0)
+        }
+        ELSE {
+            float64 q = LinearAlgebra.squareRoot((0.0 - 2.0) * FOREIGN::log(1.0 - p))
+            result = (0.0 - (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6)) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0)
+        }
+        RETURN (result)
+    }
+
+    /// A tiny positive floor (~1e-30) for the modified-Lentz guards.
+    ///
+    /// Built by a divide loop because scientific-notation literals are not
+    /// valid in code.
+    ///
+    /// Fails:   never.
+    METHOD tiny() RETURNS float64 {
+        float64 t = 1.0
+        int32 i = 0
+        WHILE i < 30 DO {
+            t = t / 10.0
+            i = i + 1
+        }
+        RETURN (t)
+    }
+}
